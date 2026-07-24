@@ -1,0 +1,39 @@
+# 사내 PC 배포용: 봇 + ngrok 터널
+#
+# 사전 준비 (레포 루트에 .env 파일 생성 — git에 안 올라감):
+#   NGROK_AUTHTOKEN=<ngrok 대시보드에서 발급>
+#   NGROK_DOMAIN=<ngrok 무료 고정 도메인, 예: xxxx.ngrok-free.app>
+# 그리고 bot/.env에 ANTHROPIC_API_KEY / TEAMS_APP_ID / TEAMS_APP_PASSWORD
+#
+# 실행:            docker compose up -d --build
+# 문서 갱신 반영:  git pull && docker compose up -d --build
+services:
+  bot:
+    build: .
+    env_file: bot/.env
+    environment:
+      - REDIS_URL=redis://redis:6379
+    ports:
+      - "127.0.0.1:5050:5050" # 호스트 로컬 전용 — deploy.sh가 /api/notify 호출
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+  ngrok:
+    image: ngrok/ngrok:latest
+    command: ["http", "bot:5050", "--url=https://${NGROK_DOMAIN}", "--log=stdout"]
+    environment:
+      - NGROK_AUTHTOKEN=${NGROK_AUTHTOKEN}
+    depends_on:
+      - bot
+    restart: unless-stopped
+
+volumes:
+  redis-data:

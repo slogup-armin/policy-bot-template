@@ -1,0 +1,14 @@
+{
+  "name": "mobis-policy-bot",
+  "private": true,
+  "description": "정책정의서 Q&A API — Claude API(claude-sonnet-5) + 프롬프트 캐싱 기반",
+  "scripts": {
+    "start:api": "node --env-file-if-exists=.env server.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "latest",
+    "@chat-adapter/state-redis": "^4.34.0",
+    "@chat-adapter/teams": "^4.34.0",
+    "chat": "^4.34.0"
+  }
+}
