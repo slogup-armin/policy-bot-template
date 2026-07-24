@@ -83,4 +83,3 @@ docs/KICKOFF_PROMPT.md ← 처음 띄우는 사람이 Claude에 붙여넣는 안
 ## 안 하는 게 나은 것 (YAGNI)
 
 - **RAG/벡터DB**: 문서가 수천 페이지로 커지기 전엔 오버엔지니어링. 검색 실패 오류만 생긴다.
-- **Custom GPT 자동 동기화**: 불가(knowledge 갱신 API 없음). 잦은 갱신이면 이 Teams 봇으로 일원화.
