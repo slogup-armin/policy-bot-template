@@ -45,7 +45,7 @@ async function getTeamsBot() {
           // TEAMS_APP_ID / TEAMS_APP_PASSWORD / TEAMS_APP_TENANT_ID env를 자동 사용
           teams: createTeamsAdapter({ appType: "SingleTenant" }),
         },
-        // Redis 영구 상태 — 재시작해도 스레드 구독 유지 (REDIS_URL env 사용)
+        // Redis 영구 상태 — 재시작해도 알림 채널 등록 유지 (REDIS_URL env 사용)
         state: createRedisState(),
         dedupeTtlMs: 600_000,
       });
@@ -63,14 +63,15 @@ async function getTeamsBot() {
         }
       }
 
+      // 1:1 DM — 모든 메시지 수신
       bot.onDirectMessage(async (thread, message) => {
         console.log("[bot] onDirectMessage");
-        await thread.subscribe();
         await answer(thread, message);
       });
 
+      // 채널·그룹챗 — @멘션한 메시지만 수신 (무멘션 대화는 지원 안 함)
       bot.onNewMention(async (thread, message) => {
-        // "@모비 알림채널등록" → 이 채널을 정책 변경 알림 대상으로 등록
+        // "@봇 알림채널등록" → 이 채널을 문서 변경 알림 대상으로 등록
         if ((message.text || "").includes(REGISTER_PHRASE)) {
           const channelId = thread.channel.id;
           const redis = await getRedis();
@@ -79,13 +80,7 @@ async function getTeamsBot() {
           await thread.post("이 채널을 문서 변경 알림 채널로 등록했습니다. 앞으로 문서가 배포되면 변경 요약을 여기에 게시합니다.");
           return;
         }
-        console.log("[bot] onNewMention → subscribe");
-        await thread.subscribe();
-        await answer(thread, message);
-      });
-
-      bot.onSubscribedMessage(async (thread, message) => {
-        console.log("[bot] onSubscribedMessage");
+        console.log("[bot] onNewMention");
         await answer(thread, message);
       });
 

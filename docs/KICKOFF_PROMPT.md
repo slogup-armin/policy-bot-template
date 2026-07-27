@@ -34,8 +34,8 @@
 
 ## 4. Teams 앱 매니페스트 + 권한
 - 개발자 포털에서 앱 생성 → 기본정보(이름=botName, 개인정보/약관 URL 필요) → 앱기능>봇 연결(범위: 개인/팀/그룹채팅).
-- 채널 무멘션 대화용 **RSC 권한**: `ChannelMessage.Read.Group`, `ChatMessage.Read.Chat` 선언 + **`webApplicationInfo.id`=봇 ID**.
 - 유효성 검사 → 조직에 게시 → **관리자 승인 요청**(사람이 승인 — 나에게 알려줘).
+- 봇은 1:1 DM과 @멘션한 메시지에만 답한다. 채널 무멘션 대화(RSC)는 지원 안 함 — 별도 권한 선언 불필요.
 
 ## 5. 실행 & 검증
 - `docker compose up -d --build` → `curl http://localhost:5050/health`.
@@ -43,8 +43,8 @@
 - 로그: `docker compose logs -f bot` (`[webhook]`/`[bot]` 태그).
 
 ## 6. Teams 실동작 & 알림
-- 관리자 승인 후 봇을 팀에 **앱으로 설치**(멘션만으론 팀 설치 안 됨 → RSC 안 켜짐).
-- 1:1/그룹챗은 멘션 없이, 채널은 `@<botName>` 멘션으로 질문 → 근거·버전 인용 답변 확인.
+- 관리자 승인 후 봇을 팀에 **앱으로 설치**(채널에서 쓰려면 앱 설치 필요).
+- 1:1 DM, 또는 채널·그룹챗에서 `@<botName>` 멘션으로 질문 → 근거·버전 인용 답변 확인.
 - 알림 받을 채널에서 `@<botName> <registerPhrase>` → 등록. 이후 문서 수정 → push → 서버에서 `./deploy.sh` 하면 변경 요약이 그 채널에 게시된다.
 - ⚠️ 배포는 `deploy.sh`만. `git reset --hard`를 직접 쓰면 gitignore된 `bot/.env`(시크릿)가 날아갈 수 있다.
 

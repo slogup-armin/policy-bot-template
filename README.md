@@ -49,13 +49,14 @@ curl -X POST http://localhost:5050/api/chat -H "content-type: application/json" 
 
 > `.env` 두 개는 `.gitignore`로 제외됨. **절대 커밋 금지.**
 
-## Teams 등록 (핵심 함정 3가지 — 실측)
+## Teams 등록 (핵심 함정 2가지 — 실측)
 
 전체 절차는 처음 띄우는 사람용 프롬프트 `docs/KICKOFF_PROMPT.md` 참고. 반드시 지켜야 할 것:
 
 1. **단일 테넌트 인증.** 개발자 포털 봇은 단일 테넌트로 동작 → `appType:"SingleTenant"` + `TEAMS_APP_TENANT_ID` 필수. (멀티테넌트로 두면 응답 발신 401)
-2. **채널 무멘션 대화 = RSC 권한.** 매니페스트에 `ChannelMessage.Read.Group` / `ChatMessage.Read.Chat` 선언 + `webApplicationInfo.id`를 봇 ID와 동일하게. 이 권한은 **팀에 앱 설치 시** 활성화(멘션만으론 설치 안 됨). 전파에 시간 걸릴 수 있음.
-3. **매니페스트 변경 시 버전 올려 재게시** → 관리자 승인. 팀 설치본은 제거 후 재추가로 강제 갱신.
+2. **매니페스트 변경 시 버전 올려 재게시** → 관리자 승인. 팀 설치본은 제거 후 재추가로 강제 갱신.
+
+> 봇은 **1:1 DM과 @멘션한 메시지에만** 답한다. 채널·그룹챗의 멘션 없는 대화(RSC)는 채널 전파가 불안정해서 이 템플릿에선 지원하지 않는다.
 
 ## 운영
 
