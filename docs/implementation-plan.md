@@ -1,0 +1,125 @@
+# Policy Bot 구현 계획
+
+작성일: 2026-07-30
+관련 문서: [아키텍처](architecture.md), [운영 기준](operations.md)
+
+## 성공 기준
+
+- Teams의 같은 대화에서 두 번째 질문이 같은 Codex thread를 재개한다.
+- 서버를 재시작해도 저장된 thread를 재개한다.
+- 정책·backend·frontend commit 중 하나가 바뀌면 새 thread를 시작한다.
+- 답변은 사용한 commit과 근거 파일을 표시한다.
+- Codex는 파일 변경·Git mutation·network 요청을 할 수 없다.
+- Git 갱신 실패 시 오래된 checkout으로 답하지 않는다.
+- 같은 대화의 동시 질문은 순서대로 한 번씩 처리한다.
+
+## 1단계: 로컬 REST Q&A
+
+예정 파일:
+
+- `package.json`
+- `src/server.mjs`
+- `src/codex.mjs`
+- `src/sessions.mjs`
+- `test/bot.test.mjs`
+
+범위:
+
+- Node.js ESM과 `@openai/codex-sdk` 사용
+- `GET /health`, localhost 전용 `POST /api/chat`
+- 새 thread 시작, 기존 thread 재개
+- 원자적 JSON 세션 저장
+- 질문 크기·timeout·빈 응답 검증
+- Codex 호출을 fake로 바꿀 수 있는 단위 경계 한 곳
+
+검증:
+
+- 첫 질문과 후속 질문의 start/resume 호출을 테스트한다.
+- 세션 파일 재로드 후 resume되는지 테스트한다.
+- 손상된 세션 파일을 자동 덮어쓰지 않는지 테스트한다.
+
+## 2단계: 저장소 동기화와 basis
+
+예정 파일:
+
+- `config/projects.example.json`
+- `src/repositories.mjs`
+- `test/repositories.test.mjs`
+
+범위:
+
+- `service/env`별 policy와 코드 저장소 정의
+- 최초 clone과 이후 `fetch`, `pull --ff-only`
+- 저장소 path·Git common directory 분리 검증
+- 모든 HEAD로 basis 생성
+- basis 변경 시 thread 교체
+
+검증:
+
+- 동일 basis는 thread를 유지한다.
+- 저장소 하나의 HEAD만 달라져도 thread를 교체한다.
+- dirty checkout, divergent branch, clone 실패를 fail-closed 처리한다.
+- Git URL이나 credential이 오류 응답과 로그에 노출되지 않는다.
+
+## 3단계: Teams 연결
+
+예정 파일:
+
+- `src/teams.mjs`
+- `test/teams.test.mjs`
+
+범위:
+
+- single-tenant webhook 인증
+- 1:1 DM과 명시적 `@mention`만 처리
+- Teams `conversationId`를 세션 키로 사용
+- 동일 대화 직렬화와 전체 Codex 동시 실행 제한
+- typing, 성공 응답, 안전한 오류 응답
+
+검증:
+
+- 다른 tenant, 서명 실패, 빈 메시지, 과대 메시지를 거부한다.
+- 중복 webhook이 답변을 두 번 만들지 않는다.
+- 질문과 내부 오류가 로그나 사용자 응답에 노출되지 않는다.
+
+## 4단계: 컨테이너 운영
+
+예정 파일:
+
+- `Dockerfile`
+- `compose.yml`
+- `.env.example`
+
+범위:
+
+- 비-root 사용자
+- clone·세션용 persistent volume
+- 작업공간과 runtime secret 분리
+- health check와 graceful shutdown
+- dependency lockfile과 고정 image tag
+
+검증:
+
+- 컨테이너 재생성 후 session과 clone을 재사용한다.
+- Codex turn에서 파일 쓰기와 network 접근이 차단된다.
+- SIGTERM 중 새 질문을 거부하고 진행 중 요청을 제한 시간 안에 종료한다.
+
+## 이번 범위에서 제외
+
+- 정책 변경·commit·push
+- 웹 관리 UI
+- RAG·vector database
+- Agents SDK·multi-agent handoff
+- 여러 replica와 Redis
+- 대화 원문 장기 보관
+- 변경 알림과 예약 동기화
+
+문서량이나 응답 지연이 실제 한계에 도달했을 때만 검색 인덱스나 요약 계층을 추가한다.
+
+## 구현 전 확인
+
+- [ ] 정책, backend, frontend 원격 Git과 기본 branch
+- [ ] `service/env`별 사용자가 열람 가능한 저장소 범위
+- [ ] Teams tenant, DM·채널 사용 범위
+- [ ] 전용 Codex 인증 방식과 사용량 한도
+- [ ] 배포 호스트의 Docker, Git credential helper, outbound 정책
