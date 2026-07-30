@@ -1,7 +1,7 @@
-# Policy Bot 설계
+# Policy Bot
 
 작성일: 2026-07-30
-상태: 설계 완료, 구현 전
+상태: 1단계 로컬 REST Q&A 구현 완료
 
 ## 목적
 
@@ -16,7 +16,7 @@
 - 저장소 commit이 하나라도 바뀌면 기존 thread를 폐기하고 새 thread를 시작한다.
 - 첫 버전은 단일 프로세스와 로컬 JSON 세션 저장소를 사용한다. 여러 replica가 필요할 때만 Redis나 DB로 바꾼다.
 
-## 예정 구조
+## 현재 구조
 
 ```text
 policy-bot/
@@ -25,21 +25,46 @@ policy-bot/
 │   ├── architecture.md
 │   ├── implementation-plan.md
 │   └── operations.md
-├── config/
-│   └── projects.example.json
 ├── src/
 │   ├── server.mjs
-│   ├── teams.mjs
 │   ├── codex.mjs
-│   ├── repositories.mjs
 │   └── sessions.mjs
 ├── test/
 │   └── bot.test.mjs
-├── Dockerfile
+├── package-lock.json
 └── package.json
 ```
 
-이번 변경은 문서만 만든다. 구현 단계에서 필요한 파일만 추가한다.
+Teams와 저장소 동기화는 아직 구현하지 않았다.
+
+## 로컬 실행
+
+Node.js 22.12 이상과 로그인된 Codex CLI가 필요하다.
+
+```bash
+npm ci
+codex login status
+BOT_WORKSPACE_DIR=/absolute/path/to/git-workspace npm start
+```
+
+서버는 `127.0.0.1:5050`에만 바인딩된다.
+
+```bash
+curl http://127.0.0.1:5050/health
+curl -X POST http://127.0.0.1:5050/api/chat \
+  -H 'content-type: application/json' \
+  -d '{"conversationId":"local-test","message":"이 정책의 근거를 알려줘"}'
+```
+
+세션은 기본적으로 `data/sessions.json`에 저장된다. `DATA_DIR`로 위치를 바꿀 수 있다. OpenAI API key는 만들지 않으며 기존 Codex CLI 로그인을 재사용한다.
+
+현재 실행법은 localhost 개발용이다. 기존 `CODEX_HOME`의 개인 session·MCP 설정을 함께 읽을 수 있으므로 Teams에 노출하지 않는다. Teams 연결 전 Bot 전용 `CODEX_HOME`과 보관 정책을 만든다.
+
+## 검증
+
+```bash
+npm test
+```
 
 ## 문서
 

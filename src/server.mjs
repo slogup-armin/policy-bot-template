@@ -1,0 +1,169 @@
+import { createServer } from "node:http";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { CodexTimeoutError, createCodexQa } from "./codex.mjs";
+import { SessionStoreError, createSessionStore } from "./sessions.mjs";
+
+const MAX_MESSAGE_BYTES = 8 * 1024;
+const MAX_BODY_BYTES = MAX_MESSAGE_BYTES + 1024;
+
+function createPolicyBotServer({ qa }) {
+  return createServer(createPolicyBotRequestHandler({ qa }));
+}
+
+function createPolicyBotRequestHandler({ qa }) {
+  if (!qa) throw new TypeError("qa is required");
+
+  return async function policyBotRequestHandler(request, response) {
+    const url = new URL(request.url || "/", "http://127.0.0.1");
+    if (request.method === "GET" && url.pathname === "/health") {
+      return sendJson(response, 200, { ok: true });
+    }
+    if (request.method !== "POST" || url.pathname !== "/api/chat") {
+      return sendJson(response, 404, { ok: false, error: "not found" });
+    }
+
+    try {
+      const body = await readJson(request);
+      const conversationId = requiredText(body.conversationId, "conversationId", 256);
+      const message = requiredText(body.message, "message", MAX_MESSAGE_BYTES);
+      const result = await qa.ask({ conversationId, message });
+      return sendJson(response, 200, { ok: true, data: result });
+    } catch (error) {
+      const status = error instanceof RequestError
+        ? error.status
+        : error instanceof SessionStoreError
+          ? 503
+          : error instanceof CodexTimeoutError
+            ? 504
+            : 502;
+      const message = error instanceof RequestError
+        ? error.message
+        : status === 503
+          ? "session storage unavailable"
+          : status === 504
+            ? "Codex timed out"
+            : "Codex request failed";
+      return sendJson(response, status, { ok: false, error: message });
+    }
+  };
+}
+
+async function readJson(request) {
+  const contentType = String(request.headers["content-type"] || "").toLowerCase();
+  if (!contentType.startsWith("application/json")) {
+    throw new RequestError(415, "content-type must be application/json");
+  }
+  const declaredLength = Number(request.headers["content-length"] || 0);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    request.resume();
+    throw new RequestError(413, "request body is too large");
+  }
+
+  let size = 0;
+  let tooLarge = false;
+  const chunks = [];
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      tooLarge = true;
+      continue;
+    }
+    chunks.push(chunk);
+  }
+  if (tooLarge) throw new RequestError(413, "request body is too large");
+
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+    return value;
+  } catch {
+    throw new RequestError(400, "request body must be a JSON object");
+  }
+}
+
+function requiredText(value, name, maxLength) {
+  if (typeof value !== "string") throw new RequestError(400, `${name} is required`);
+  const normalized = value.trim();
+  if (!normalized) throw new RequestError(400, `${name} is required`);
+  if (Buffer.byteLength(normalized, "utf8") > maxLength) {
+    throw new RequestError(400, `${name} is too long`);
+  }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(normalized)) {
+    throw new RequestError(400, `${name} contains control characters`);
+  }
+  return normalized;
+}
+
+function sendJson(response, status, value) {
+  response.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  response.end(`${JSON.stringify(value)}\n`);
+}
+
+class RequestError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = "RequestError";
+    this.status = status;
+  }
+}
+
+async function main() {
+  const dataDirectory = resolve(process.env.DATA_DIR || "data");
+  const configuredWorkspace = String(process.env.BOT_WORKSPACE_DIR || "").trim();
+  if (!configuredWorkspace) throw new TypeError("BOT_WORKSPACE_DIR is required");
+  const workingDirectory = resolve(configuredWorkspace);
+  const sessions = createSessionStore({ filePath: join(dataDirectory, "sessions.json") });
+  await sessions.initialize();
+  const server = createPolicyBotServer({
+    qa: createCodexQa({ sessions, workingDirectory }),
+  });
+  const port = portNumber(process.env.PORT || "5050");
+  await listen(server, port);
+  console.log(`Policy Bot listening on http://127.0.0.1:${port}`);
+}
+
+function listen(server, port) {
+  return new Promise((resolve, reject) => {
+    const onError = (error) => {
+      server.off("listening", onListening);
+      reject(error);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(port, "127.0.0.1");
+  });
+}
+
+function portNumber(value) {
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new TypeError("PORT must be an integer from 1 through 65535");
+  }
+  return port;
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : "Policy Bot failed to start");
+    process.exitCode = 1;
+  });
+}
+
+export {
+  MAX_BODY_BYTES,
+  MAX_MESSAGE_BYTES,
+  RequestError,
+  createPolicyBotRequestHandler,
+  createPolicyBotServer,
+  listen,
+  portNumber,
+  requiredText,
+};

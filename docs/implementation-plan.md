@@ -9,11 +9,14 @@
 - 서버를 재시작해도 저장된 thread를 재개한다.
 - 정책·backend·frontend commit 중 하나가 바뀌면 새 thread를 시작한다.
 - 답변은 사용한 commit과 근거 파일을 표시한다.
-- Codex는 파일 변경·Git mutation·network 요청을 할 수 없다.
+- Codex turn은 read-only이고 shell/web network가 비활성화된다.
+- Teams 연결 전 Bot 전용 `CODEX_HOME`으로 개인 MCP·session을 격리한다.
 - Git 갱신 실패 시 오래된 checkout으로 답하지 않는다.
 - 같은 대화의 동시 질문은 순서대로 한 번씩 처리한다.
 
 ## 1단계: 로컬 REST Q&A
+
+상태: 2026-07-30 완료
 
 예정 파일:
 
@@ -37,6 +40,13 @@
 - 첫 질문과 후속 질문의 start/resume 호출을 테스트한다.
 - 세션 파일 재로드 후 resume되는지 테스트한다.
 - 손상된 세션 파일을 자동 덮어쓰지 않는지 테스트한다.
+
+2026-07-30 검증 결과:
+
+- `npm test`: 8개 통과
+- 기존 Codex CLI ChatGPT 로그인으로 실제 SDK thread start·프로세스 재시작 후 resume 성공
+- 비-Git 상위 작업공간에서 `skipGitRepoCheck` 경로 성공
+- localhost 서버 시작과 `GET /health` 200 확인
 
 ## 2단계: 저장소 동기화와 basis
 
@@ -111,7 +121,7 @@
 - RAG·vector database
 - Agents SDK·multi-agent handoff
 - 여러 replica와 Redis
-- 대화 원문 장기 보관
+- 별도 DB에 대화 원문 복제 저장. Codex SDK thread 기록은 `CODEX_HOME`에 보존된다.
 - 변경 알림과 예약 동기화
 
 문서량이나 응답 지연이 실제 한계에 도달했을 때만 검색 인덱스나 요약 계층을 추가한다.
@@ -121,5 +131,6 @@
 - [ ] 정책, backend, frontend 원격 Git과 기본 branch
 - [ ] `service/env`별 사용자가 열람 가능한 저장소 범위
 - [ ] Teams tenant, DM·채널 사용 범위
-- [ ] 전용 Codex 인증 방식과 사용량 한도
+- [x] 로컬 인증은 기존 Codex CLI ChatGPT 로그인 사용
+- [ ] 배포용 `CODEX_HOME`, 로그인 프로필, MCP 비활성화, 보관 기간과 사용량 한도
 - [ ] 배포 호스트의 Docker, Git credential helper, outbound 정책

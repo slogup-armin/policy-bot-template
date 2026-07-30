@@ -16,12 +16,13 @@
 
 환경 변수나 secret store에 둘 값:
 
-- Codex 인증 정보
 - Git credential
 - Teams app ID, tenant ID, client secret
 - 내부 REST bearer token
 
 Git URL에 credential을 포함하지 않는다. `.env`와 실제 프로젝트 설정은 commit하지 않는다.
+
+로컬 1단계는 기존 Codex CLI ChatGPT 로그인을 사용한다. Bot의 `.env`에 OpenAI API key를 만들지 않는다. 이 방식은 localhost 테스트 전용이다. Teams 연결 전 보호된 전용 `CODEX_HOME`을 만들고 개인 MCP·plugin 설정을 포함하지 않는다.
 
 ## 시작 절차
 
@@ -47,7 +48,7 @@ Git URL에 credential을 포함하지 않는다. `.env`와 실제 프로젝트 �
 ## 세션 운영
 
 - 세션 저장은 임시 파일 작성, `fsync`, rename 순서로 원자화한다.
-- 세션 만료 기본값은 마지막 사용 후 7일이다.
+- 1단계에는 자동 만료가 없다. Teams 연결 전 mapping과 Codex thread 기록의 보관 기간을 정한다.
 - 만료 세션은 thread ID 매핑만 제거한다. Git clone은 제거하지 않는다.
 - 세션 저장소 손상 시 자동 초기화하지 않는다. 원본을 보존하고 서비스 준비 상태를 실패로 표시한다.
 - 사용자 요청이 있으면 해당 대화의 thread 매핑만 삭제한다.
@@ -62,7 +63,7 @@ Git URL에 credential을 포함하지 않는다. `.env`와 실제 프로젝트 �
 | Codex turn timeout | 120초 | 저장소 규모별 측정 후 |
 | 대화별 대기열 | 실행 1개 + 대기 3개 | Teams 사용 패턴 확인 후 |
 | 전체 Codex 동시 실행 | 4개 | CPU·메모리·rate limit 측정 후 |
-| 세션 만료 | 7일 | 사용자 재질문 간격 확인 후 |
+| 세션 만료 | 1단계 미구현 | Teams 연결 전 보관 정책 결정 |
 
 물리 호스트와 API 한도에 따라 동시 실행 수는 조정 가능하게 둔다.
 

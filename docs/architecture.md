@@ -74,7 +74,7 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 | turn 실행 중 | 같은 대화 질문 | 앞 turn 종료까지 대기 |
 | 저장 손상 | 모든 질문 | 자동 삭제하지 않고 운영 오류 반환 |
 
-저장 필드는 `threadId`, policy commit, 저장소별 commit, `updatedAt`만 둔다. 질문·답변 원문은 저장하지 않는다. 세션 파일은 임시 상태이므로 유실되면 새 thread를 시작한다.
+Bot의 `sessions.json`에는 `threadId`, policy commit, 저장소별 commit, `updatedAt`만 둔다. Codex SDK는 thread 재개를 위해 질문·답변 기록을 `CODEX_HOME`에 별도로 보존한다. 세션 매핑이 유실되면 새 thread를 시작한다.
 
 ## 답변 규칙
 
@@ -100,6 +100,7 @@ Codex developer instruction은 다음 계약을 고정한다.
 - 로그에는 질문·답변·사용자 이름을 기록하지 않는다.
 - 내부 REST 테스트 endpoint는 localhost 또는 별도 bearer token으로 제한한다.
 - timeout, 질문 크기, 대화별 queue 길이, 전체 Codex 동시 실행 수를 제한한다.
+- Teams 연결 전 Bot 전용 `CODEX_HOME`을 만들고 개인 MCP·plugin·session과 분리한다.
 
 read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 수 없는 저장소를 같은 scope에 넣지 않는다.
 
@@ -115,4 +116,5 @@ read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 �
 
 - Teams adapter 패키지는 구현 시작 시 현재 Microsoft 공식 지원 상태를 확인해 선택한다.
 - frontend가 여러 저장소인지 단일 저장소인지 실제 `service/env` 매핑을 확인해야 한다.
-- Codex 인증을 전용 API key와 전용 로그인 프로필 중 무엇으로 운영할지 결정해야 한다.
+- 로컬 1단계는 기존 Codex CLI ChatGPT 로그인을 사용한다. 이 상태는 localhost 테스트 전용이다.
+- Teams 연결 전에 전용 `CODEX_HOME` 생성·로그인·MCP 비활성화·thread 보관/삭제 절차를 정해야 한다.
