@@ -1,6 +1,6 @@
 # Policy Bot 아키텍처
 
-작성일: 2026-07-30
+작성일: 2026-07-31
 관련 문서: [README](../README.md), [구현 계획](implementation-plan.md), [운영 기준](operations.md)
 
 ## 목적
@@ -25,7 +25,7 @@ flowchart LR
   A --> T
 ```
 
-- Teams webhook: Teams 요청 인증, 입력 정규화, 응답 전송만 담당한다.
+- Teams webhook: `@microsoft/teams.apps`가 요청 인증과 `/api/messages` endpoint를 맡는다. 앱은 tenant·allowlist·대화 유형을 추가 검증하고 typing을 먼저 반환한 뒤 답변을 proactive message로 보낸다.
 - 질문 처리기: `service/env`, 동시 실행, Git 기준과 thread 생명주기를 결정한다.
 - Git 동기화: 앱 전용 clone을 `fetch`와 `pull --ff-only`로 최신화한다.
 - 세션 저장소: Teams 대화와 Codex thread, 조회 기준 commit을 연결한다.
@@ -48,19 +48,19 @@ DATA_DIR/
 
 `scope-id`는 정규화한 `service/env`의 해시다. 사용자 입력을 경로에 직접 넣지 않는다. Git credential, `.env`, Codex 인증 파일은 작업공간에 두지 않는다.
 
-Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신 권한을 가지지만 Codex turn은 read-only sandbox로 실행한다.
+Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신 권한을 가지지만 Codex turn은 전용 permission profile에서 workspace root 읽기만 허용한다. root·임시 디렉터리는 거부하고 network, approval, apps, hooks, memories, multi-agent를 끈다.
 
 ## 질문 흐름
 
-1. Teams adapter가 tenant와 메시지 크기를 검증한다.
-2. 질문 처리기가 `service/env` 설정과 대화 접근 권한을 확인한다.
+1. Teams SDK가 요청을 인증하고 앱이 tenant, 사용자·팀 allowlist, 메시지 크기를 검증한다.
+2. DM 또는 bot이 명시적으로 mention된 채널·그룹 질문만 받는다.
 3. 같은 `service/env`의 진행 중 turn이 있으면 뒤에 직렬화한다. Git 갱신부터 Codex 응답 완료까지 checkout을 고정한다.
 4. 모든 clone을 갱신한다. 하나라도 실패하거나 fast-forward가 아니면 질문을 실행하지 않는다.
 5. 각 저장소의 `HEAD`를 읽어 basis를 만든다.
 6. 저장된 basis가 같으면 `resumeThread(threadId)`, 다르면 새 thread를 사용한다.
 7. Codex가 정책과 코드를 읽고 답변과 근거를 작성한다.
 8. 성공한 turn의 thread ID, basis, `updatedAt`을 원자적으로 저장한다.
-9. Teams에 답변을 보낸다.
+9. Teams proactive message로 답변을 보낸다.
 
 ## 세션 상태
 
@@ -95,13 +95,15 @@ Codex developer instruction은 다음 계약을 고정한다.
 ## 안전 경계
 
 - Teams single-tenant 인증 후 허용 사용자 또는 팀만 접근시킨다.
-- Codex sandbox는 read-only, network disabled, approval 불가로 고정한다.
+- Codex sandbox는 workspace read-only, 그 밖의 root·임시 경로 거부, network disabled, approval 불가로 고정한다.
+- Teams listener를 열기 전에 실제 Codex sandbox에서 workspace 읽기, workspace 쓰기와 전용 Codex 홈 읽기 차단을 확인한다. Linux에서는 `/proc/1/environ` 읽기 차단도 확인한다.
+- runtime wrapper는 `codex exec --ignore-user-config`를 강제한다. 인증과 thread는 전용 `CODEX_HOME`에서 재사용하되 사용자 config는 읽지 않는다.
 - clone에는 tracked source만 존재하게 하고 runtime secret을 만들지 않는다.
 - Git 자격 증명은 작업공간 밖의 전용 credential helper로 제공한다.
 - 로그에는 질문·답변·사용자 이름을 기록하지 않는다.
-- 내부 REST 테스트 endpoint는 localhost 또는 별도 bearer token으로 제한한다.
-- timeout과 질문 크기를 제한한다. Teams 연결 전 queue 길이와 전체 Codex 동시 실행 수도 제한한다.
-- Teams 연결 전 Bot 전용 `CODEX_HOME`을 만들고 개인 MCP·plugin·session과 분리한다.
+- 내부 REST 테스트 endpoint는 localhost에만 바인딩한다.
+- timeout과 질문 크기를 제한하고 프로세스의 Teams 처리 중 요청은 3건까지만 받는다.
+- Bot 전용 `CODEX_HOME`을 요구하고 개인 Codex 홈을 거부한다.
 
 read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 수 없는 저장소를 같은 scope에 넣지 않는다.
 
@@ -113,10 +115,15 @@ read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 �
 - 빈 답변: 실패 처리하고 세션 상태를 갱신하지 않는다.
 - 서버 재시작: 저장된 thread ID와 basis로 재개한다. 재개 실패 시 한 번 새 thread로 대체한다.
 - commit 변경: 대화 문맥보다 최신 근거를 우선해 새 thread를 만든다.
+- 종료 신호: health를 503으로 바꾸고 새 질문을 거부한 뒤 진행 중 Git·Codex 작업을 abort하고 listener와 백그라운드 작업을 닫는다.
+
+## 배포 차단 사항
+
+- Docker/Linux에서 bubblewrap와 user namespace가 현재 Compose 보안 옵션으로 동작하는지 확인하지 못했다. image build도 완료하지 못했으므로 배포하지 않는다.
+- private Git credential과 전용 Codex 로그인 자동 bootstrap·시작 시 인증 검증이 없다.
+- 실제 private 저장소·Codex·Teams 요청 서명·응답 전체 E2E를 실행하지 않았다.
 
 ## 미확정 사항
 
-- Teams adapter 패키지는 구현 시작 시 현재 Microsoft 공식 지원 상태를 확인해 선택한다.
 - frontend가 여러 저장소인지 단일 저장소인지 실제 `service/env` 매핑을 확인해야 한다.
-- 현재 로컬 실행은 기존 Codex CLI ChatGPT 로그인을 사용한다. 이 상태는 localhost 테스트 전용이다.
-- Teams 연결 전에 전용 `CODEX_HOME` 생성·로그인·MCP 비활성화·thread 보관/삭제 절차를 정해야 한다.
+- 전용 `CODEX_HOME` 생성·로그인·thread 보관/삭제 절차를 정해야 한다.

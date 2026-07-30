@@ -1,6 +1,6 @@
 # Policy Bot 운영 기준
 
-작성일: 2026-07-30
+작성일: 2026-07-31
 관련 문서: [아키텍처](architecture.md), [구현 계획](implementation-plan.md)
 
 ## 설정 계약
@@ -20,19 +20,32 @@
 
 - Git credential
 - Teams app ID, tenant ID, client secret
-- 내부 REST bearer token
+- Teams 고정 `service/env`, 허용 사용자·팀 ID
+- 개인 홈과 다른 절대 경로의 `POLICY_BOT_CODEX_HOME`
 
 Git URL에 credential을 포함하지 않는다. 운영 원격은 HTTPS 또는 SSH를 사용한다. 임의 Git remote helper protocol은 거부하며, `file:`과 절대 경로는 로컬 테스트에만 사용한다. `.env`와 실제 프로젝트 설정은 commit하지 않는다.
 
-현재 로컬 실행은 기존 Codex CLI ChatGPT 로그인을 사용한다. Bot의 `.env`에 OpenAI API key를 만들지 않는다. 이 방식은 localhost 테스트 전용이다. Teams 연결 전 보호된 전용 `CODEX_HOME`을 만들고 개인 MCP·plugin 설정을 포함하지 않는다.
+현재 REST 로컬 실행은 기존 Codex CLI ChatGPT 로그인을 사용한다. Bot의 `.env`에 OpenAI API key를 만들지 않는다. Teams 실행은 보호된 전용 `CODEX_HOME`을 요구하고 개인 Codex 홈을 거부한다. runtime wrapper는 `codex exec --ignore-user-config`를 강제해 사용자 config를 제외하고 전용 홈의 인증·thread만 재사용한다.
+
+전용 로그인은 현재 수동 절차다.
+
+```bash
+mkdir -p /absolute/path/to/policy-bot-codex-home
+chmod 700 /absolute/path/to/policy-bot-codex-home
+env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/policy-bot-codex-home codex login
+env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/policy-bot-codex-home codex login status
+```
+
+자동 bootstrap과 시작 시 인증 검증은 아직 없다. REST endpoint는 `127.0.0.1`에만 바인딩하며 외부 공개를 지원하지 않는다.
 
 ## 시작 절차
 
 1. 설정 schema와 중복 `service/env`를 검증한다.
 2. 데이터 디렉터리 권한과 세션 파일을 검증한다.
-3. HTTP listener를 시작한다.
+3. Codex sandbox preflight로 workspace 읽기만 허용되고 workspace 쓰기와 전용 Codex 홈 읽기가 차단되는지 확인한다. Linux에서는 `/proc/1/environ` 읽기 차단도 확인한다.
+4. Teams HTTP listener를 시작한다.
 
-초기 clone과 Codex 인증 확인은 첫 질문에서 수행된다. 운영 준비 점검에서는 모든 scope를 질문으로 미리 확인해 Git 인증·용량·Codex 로그인 문제를 배포 전에 찾는다.
+초기 clone과 Codex 인증 확인은 첫 질문에서 수행된다. private Git credential과 전용 Codex 로그인 자동 bootstrap은 아직 없으며 실제 private 저장소 E2E도 실행하지 않았다.
 
 ## Git 갱신 규칙
 
@@ -49,7 +62,7 @@ Git URL에 credential을 포함하지 않는다. 운영 원격은 HTTPS 또는 S
 ## 세션 운영
 
 - 세션 저장은 임시 파일 작성, `fsync`, rename 순서로 원자화한다.
-- 현재 자동 만료가 없다. Teams 연결 전 mapping과 Codex thread 기록의 보관 기간을 정한다.
+- 현재 자동 만료가 없다. Teams 운영 전 mapping과 Codex thread 기록의 보관 기간을 정한다.
 - 만료 세션은 thread ID 매핑만 제거한다. Git clone은 제거하지 않는다.
 - 세션 저장소 손상 시 자동 초기화하지 않는다. 원본을 보존하고 서비스 준비 상태를 실패로 표시한다.
 - 사용자 요청이 있으면 해당 대화의 thread 매핑만 삭제한다.
@@ -63,9 +76,9 @@ Git URL에 credential을 포함하지 않는다. 운영 원격은 HTTPS 또는 S
 | 질문 길이 | 8 KiB | 실제 정상 질문이 반복 거부될 때 |
 | Codex turn timeout | 120초 | 저장소 규모별 측정 후 |
 | scope별 Codex 실행 | 1개 | immutable checkout이 필요해질 때 재설계 |
-| scope별 대기열 | 2단계 제한 없음 | Teams 연결 전 상한 추가 |
-| 전체 Codex 동시 실행 | 2단계 제한 없음 | Teams 연결 전 4개부터 측정 |
-| 세션 만료 | 미구현 | Teams 연결 전 보관 정책 결정 |
+| Teams 처리 중 요청 | 프로세스당 3개 | 부하 측정 후 |
+| Teams 중복 event | 10분, 최대 1,000개 | 재전송 패턴 측정 후 |
+| 세션 만료 | 미구현 | Teams 운영 전 보관 정책 결정 |
 
 물리 호스트와 API 한도에 따라 동시 실행 수는 조정 가능하게 둔다.
 
@@ -99,9 +112,15 @@ Git URL에 credential을 포함하지 않는다. 운영 원격은 HTTPS 또는 S
 | thread 재개 실패 | 해당 대화만 새 thread로 교체 |
 | sessions.json 손상 | 서비스 중지, 파일 보존, 마지막 정상 백업 또는 수동 복구 |
 | Teams 중복 이벤트 | webhook event ID dedupe 상태 확인 |
+| sandbox preflight 실패 | listener를 열지 말고 Docker user namespace·bubblewrap·permission profile 확인 |
+
+## 종료 절차
+
+`SIGTERM`·`SIGINT` 수신 시 health는 503을 반환하고 새 질문을 받지 않는다. 진행 중 Git 자식 프로세스와 Codex turn을 abort하고 Teams listener를 닫은 뒤 백그라운드 작업 종료를 기다린다. Compose 종료 유예는 130초다.
 
 ## 배포와 롤백
 
+- 현재 배포 금지다. Docker/Linux의 bubblewrap·user namespace 동작과 image build가 검증되지 않았다.
 - 앱 image와 dependency lockfile을 함께 버전 관리한다.
 - 배포 전 테스트, image build, read-only sandbox 확인을 실행한다.
 - 롤백은 이전 image로만 수행한다. clone이나 세션 volume을 자동 삭제하지 않는다.
@@ -109,6 +128,9 @@ Git URL에 credential을 포함하지 않는다. 운영 원격은 HTTPS 또는 S
 
 ## 미확정 사항
 
+- private Git credential과 전용 Codex 로그인 자동 bootstrap·시작 시 인증 검증
+- 실제 private 저장소·Codex·Teams 요청 서명·응답 E2E
+- Docker image build와 Linux container sandbox preflight
 - 실제 운영 세션 만료와 동시 실행 수는 부하 측정이 필요하다.
 - 감사 목적으로 질문·답변 보관이 필요하면 보관 기간, 접근 권한, 개인정보 처리를 별도 결정해야 한다.
 - 정책 Push 직후 알림이나 선제 동기화는 Q&A 안정화 후 필요성을 판단한다.

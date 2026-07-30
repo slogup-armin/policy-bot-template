@@ -1,7 +1,7 @@
 # Policy Bot
 
-작성일: 2026-07-30
-상태: 2단계 저장소 동기화와 commit basis 구현 완료
+작성일: 2026-07-31
+상태: Teams·컨테이너 코드 구현 완료, 운영 검증 전이라 배포 금지
 
 ## 목적
 
@@ -22,6 +22,11 @@
 policy-bot/
 ├── config/
 │   └── projects.example.json
+├── bin/
+│   └── policy-bot-codex
+├── Dockerfile
+├── compose.yml
+├── .env.example
 ├── README.md
 ├── docs/
 │   ├── architecture.md
@@ -29,21 +34,23 @@ policy-bot/
 │   └── operations.md
 ├── src/
 │   ├── server.mjs
+│   ├── teams.mjs
 │   ├── codex.mjs
 │   ├── repositories.mjs
 │   └── sessions.mjs
 ├── test/
 │   ├── bot.test.mjs
-│   └── repositories.test.mjs
+│   ├── repositories.test.mjs
+│   └── teams.test.mjs
 ├── package-lock.json
 └── package.json
 ```
 
-Teams 연결은 아직 구현하지 않았다.
+Teams 연결은 `@microsoft/teams.apps` 2.0.14를 사용한다. single-tenant, 사용자·팀 allowlist, DM과 명시적 bot mention, 중복 이벤트 제거, 처리 중 3건 상한을 적용한다. webhook에는 먼저 typing을 반환하고 답변은 proactive message로 전송한다.
 
 ## 로컬 실행
 
-Node.js 22.12 이상과 로그인된 Codex CLI가 필요하다.
+Node.js 22.12 이상과 로그인된 Codex CLI가 필요하다. 아래 REST 실행은 localhost 개발용이다.
 
 ```bash
 npm ci
@@ -69,13 +76,42 @@ curl -X POST http://127.0.0.1:5050/api/chat \
 이후 질문은 `fetch`와 `pull --ff-only`가 모두 성공한 commit basis로만 답한다.
 세션은 `data/sessions.json`에 저장된다. OpenAI API key는 만들지 않으며 기존 Codex CLI 로그인을 재사용한다.
 
-현재 실행법은 localhost 개발용이다. 기존 `CODEX_HOME`의 개인 session·MCP 설정을 함께 읽을 수 있으므로 Teams에 노출하지 않는다. Teams 연결 전 Bot 전용 `CODEX_HOME`과 보관 정책을 만든다.
+Teams 프로세스는 `.env.example`의 Teams 자격 증명, 고정 `service/env`, allowlist, 개인 홈과 다른 절대 경로의 `POLICY_BOT_CODEX_HOME`을 요구한다. runtime wrapper는 `codex exec --ignore-user-config`를 강제해 사용자 설정을 읽지 않고 인증·thread만 전용 Codex 홈에서 재사용한다. 시작 전에 Codex sandbox preflight가 작업공간 읽기만 허용하고 작업공간 쓰기와 전용 Codex 홈 읽기를 차단하는지 확인한다. Linux에서는 `/proc/1/environ` 읽기 차단도 확인한다. 실패하면 listener를 열지 않는다.
+
+전용 로그인은 아직 자동화되지 않았다. 최초 한 번 수동으로 준비한다.
+
+```bash
+mkdir -p /absolute/path/to/policy-bot-codex-home
+chmod 700 /absolute/path/to/policy-bot-codex-home
+env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/policy-bot-codex-home codex login
+env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/policy-bot-codex-home codex login status
+```
+
+```bash
+cp .env.example .env
+# secret, allowlist, 전용 POLICY_BOT_CODEX_HOME 설정
+npm run start:teams
+```
+
+`SIGTERM`·`SIGINT`를 받으면 health가 503으로 바뀌고 새 질문을 중단한다. 진행 중 Git·Codex 작업을 abort한 뒤 Teams listener와 백그라운드 작업을 종료한다.
+
+## 배포 상태
+
+현재 배포 금지다. macOS에서는 실제 Codex sandbox preflight가 통과했지만 Docker/Linux의 bubblewrap·user namespace 동작과 image build를 검증하지 못했다. private Git 인증, 전용 Codex 로그인 자동 bootstrap·시작 시 인증 검증도 완료되지 않았다. 실제 private 저장소, Codex, Teams 요청 서명·응답을 잇는 E2E는 실행하지 않았다.
+
+`compose.yml`은 비-root, read-only root filesystem, capability 제거, 별도 data·Codex volume, localhost port, health check, 130초 종료 유예를 정의한다. 현재는 다음 정적 검증까지만 허용한다.
+
+```bash
+docker compose config
+```
 
 ## 검증
 
 ```bash
 npm test
 ```
+
+2026-07-31 기준 32개 테스트가 통과한다.
 
 ## 문서
 

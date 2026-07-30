@@ -1,6 +1,6 @@
 # Policy Bot 구현 계획
 
-작성일: 2026-07-30
+작성일: 2026-07-31
 관련 문서: [아키텍처](architecture.md), [운영 기준](operations.md)
 
 ## 성공 기준
@@ -10,7 +10,7 @@
 - 정책·backend·frontend commit 중 하나가 바뀌면 새 thread를 시작한다.
 - 답변은 사용한 commit과 근거 파일을 표시한다.
 - Codex turn은 read-only이고 shell/web network가 비활성화된다.
-- Teams 연결 전 Bot 전용 `CODEX_HOME`으로 개인 MCP·session을 격리한다.
+- Teams 운영 전 Bot 전용 `CODEX_HOME`으로 개인 MCP·session을 격리한다.
 - Git 갱신 실패 시 오래된 checkout으로 답하지 않는다.
 - 같은 대화의 동시 질문은 순서대로 한 번씩 처리한다.
 
@@ -18,7 +18,7 @@
 
 상태: 2026-07-30 완료
 
-예정 파일:
+파일:
 
 - `package.json`
 - `src/server.mjs`
@@ -86,7 +86,9 @@
 
 ## 3단계: Teams 연결
 
-예정 파일:
+상태: 2026-07-30 구현 완료, 실제 Teams E2E 미실행
+
+파일:
 
 - `src/teams.mjs`
 - `test/teams.test.mjs`
@@ -95,9 +97,11 @@
 
 - single-tenant webhook 인증
 - 1:1 DM과 명시적 `@mention`만 처리
+- 사용자·팀 allowlist 필수
 - Teams `conversationId`를 세션 키로 사용
 - 동일 대화 직렬화와 전체 Codex 동시 실행 제한
-- typing, 성공 응답, 안전한 오류 응답
+- 중복 event 제거, 처리 중 3건 상한
+- typing, proactive 성공 응답, 안전한 오류 응답
 
 검증:
 
@@ -105,9 +109,16 @@
 - 중복 webhook이 답변을 두 번 만들지 않는다.
 - 질문과 내부 오류가 로그나 사용자 응답에 노출되지 않는다.
 
+2026-07-31 검증 결과:
+
+- Teams 단위 테스트에서 tenant·allowlist·mention·중복·상한·오류 은닉을 확인했다.
+- 실제 Teams app 등록, 서명된 webhook 인증, proactive 전송 E2E는 실행하지 않았다.
+
 ## 4단계: 컨테이너 운영
 
-예정 파일:
+상태: 2026-07-31 코드 구현 완료, Docker/Linux 검증 전이라 배포 금지
+
+파일:
 
 - `Dockerfile`
 - `compose.yml`
@@ -120,12 +131,24 @@
 - 작업공간과 runtime secret 분리
 - health check와 graceful shutdown
 - dependency lockfile과 고정 image tag
+- 시작 전 Codex sandbox fail-closed preflight
+- `--ignore-user-config` runtime wrapper와 전용 `CODEX_HOME` 인증·thread 재사용
+- SIGTERM·SIGINT에서 새 요청 거부와 Git·Codex abort
 
 검증:
 
 - 컨테이너 재생성 후 session과 clone을 재사용한다.
 - Codex turn에서 파일 쓰기와 network 접근이 차단된다.
 - SIGTERM 중 새 질문을 거부하고 진행 중 요청을 제한 시간 안에 종료한다.
+
+2026-07-31 검증 결과:
+
+- `npm test`: 전체 32개 통과
+- `docker compose config` 통과
+- host Teams health 200, draining health 503 확인
+- macOS의 실제 Codex sandbox preflight에서 workspace 읽기만 허용하고 workspace 쓰기, 전용 Codex 홈·외부 읽기를 차단함을 확인
+- Docker image pull 단계가 완료되지 않아 image build와 Linux container preflight를 실행하지 못함
+- bubblewrap·user namespace와 Compose 보안 옵션의 호환성 미검증
 
 ## 이번 범위에서 제외
 
@@ -147,3 +170,6 @@
 - [x] 로컬 인증은 기존 Codex CLI ChatGPT 로그인 사용
 - [ ] 배포용 `CODEX_HOME`, 로그인 프로필, MCP 비활성화, 보관 기간과 사용량 한도
 - [ ] 배포 호스트의 Docker, Git credential helper, outbound 정책
+- [ ] private Git 인증과 전용 Codex 로그인 자동 bootstrap·시작 시 인증 검증
+- [ ] 실제 private 저장소·Codex·Teams 요청 서명·응답 E2E
+- [ ] Docker image build와 Linux bubblewrap·user namespace sandbox preflight
