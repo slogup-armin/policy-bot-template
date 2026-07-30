@@ -128,19 +128,23 @@ class RequestError extends Error {
 }
 
 async function main() {
-  const dataDirectory = resolve(process.env.DATA_DIR || "data");
-  const projects = await loadProjects(
-    resolve(process.env.PROJECTS_FILE || "config/projects.json"),
-  );
-  const repositories = createRepositoryManager({ dataDirectory, projects });
-  const sessions = createSessionStore({ filePath: join(dataDirectory, "sessions.json") });
-  await sessions.initialize();
-  const server = createPolicyBotServer({
-    qa: createCodexQa({ repositories, sessions }),
-  });
+  const qa = await createPolicyBotQa();
+  const server = createPolicyBotServer({ qa });
   const port = portNumber(process.env.PORT || "5050");
   await listen(server, port);
   console.log(`Policy Bot listening on http://127.0.0.1:${port}`);
+}
+
+async function createPolicyBotQa({
+  dataDirectory = resolve(process.env.DATA_DIR || "data"),
+  projectsFile = resolve(process.env.PROJECTS_FILE || "config/projects.json"),
+  codexEnv,
+} = {}) {
+  const projects = await loadProjects(projectsFile);
+  const repositories = createRepositoryManager({ dataDirectory, projects });
+  const sessions = createSessionStore({ filePath: join(dataDirectory, "sessions.json") });
+  await sessions.initialize();
+  return createCodexQa({ codexEnv, repositories, sessions });
 }
 
 function listen(server, port) {
@@ -178,6 +182,7 @@ export {
   MAX_BODY_BYTES,
   MAX_MESSAGE_BYTES,
   RequestError,
+  createPolicyBotQa,
   createPolicyBotRequestHandler,
   createPolicyBotServer,
   listen,

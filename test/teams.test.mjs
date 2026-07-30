@@ -1,0 +1,242 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  BUSY_MESSAGE,
+  EMPTY_MESSAGE,
+  ERROR_MESSAGE,
+  LARGE_MESSAGE,
+  botCodexEnvironment,
+  createTeamsMessageHandler,
+  requiredEnvironment,
+  startTeamsApp,
+  threadRootMessageId,
+} from "../src/teams.mjs";
+
+const TENANT_ID = "tenant-1";
+const SERVICE = "pharma-mall";
+const ENV = "dev";
+
+test("DM 질문을 백그라운드에서 답하고 Teams conversation을 세션 키로 쓴다", async () => {
+  const gate = deferred();
+  const harness = createHarness({ qa: { ask: () => gate.promise } });
+
+  await harness.handler.handle(harness.context(activity({ text: " 정책은? " })));
+  assert.deepEqual(harness.sent, [{ type: "typing" }]);
+  assert.equal(harness.proactive.length, 0);
+
+  gate.resolve({ answer: "근거 답변" });
+  await harness.handler.waitForIdle();
+  assert.deepEqual(harness.calls, [{
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation-1",
+    message: "정책은?",
+  }]);
+  assert.deepEqual(harness.proactive, [{
+    conversationId: "conversation-1",
+    conversationType: "personal",
+    rootMessageId: "100",
+    text: "근거 답변",
+  }]);
+});
+
+test("채널은 bot mention만 처리하고 해당 mention만 질문에서 제거한다", async () => {
+  const harness = createHarness({ allowedUserIds: [], allowedTeamIds: ["team-1"] });
+  const noMention = activity({ conversationType: "channel", teamId: "team-1", text: "정책은?" });
+  await harness.handler.handle(harness.context(noMention));
+  assert.equal(harness.calls.length, 0);
+
+  const mentioned = activity({
+    conversationType: "channel",
+    conversationId: "channel-1;messageid=777",
+    aadObjectId: "other-user",
+    teamId: "team-1",
+    text: "<at>Policy Bot</at> <at>Kim</at> 정책은?",
+    entities: [
+      { type: "mention", mentioned: { id: "bot-1" }, text: "<at>Policy Bot</at>" },
+      { type: "mention", mentioned: { id: "user-2" }, text: "<at>Kim</at>" },
+    ],
+  });
+  await harness.handler.handle(harness.context(mentioned));
+  await harness.handler.waitForIdle();
+
+  assert.equal(harness.calls[0].message, "<at>Kim</at> 정책은?");
+  assert.equal(harness.proactive[0].rootMessageId, "777");
+  assert.equal(harness.proactive[0].conversationType, "channel");
+});
+
+test("다른 tenant, 빈 질문, 과대 질문을 Codex에 보내지 않는다", async () => {
+  const harness = createHarness();
+  await harness.handler.handle(harness.context(activity({ tenantId: "other" })));
+  await harness.handler.handle(harness.context(activity({ id: "unauthorized", aadObjectId: "other" })));
+  await harness.handler.handle(harness.context(activity({ id: "101", text: "   " })));
+  await harness.handler.handle(harness.context(activity({ id: "102", text: "가".repeat(8193) })));
+
+  assert.equal(harness.calls.length, 0);
+  assert.deepEqual(harness.sent, [EMPTY_MESSAGE, LARGE_MESSAGE]);
+
+  const teamOnly = createHarness({ allowedUserIds: [], allowedTeamIds: ["team-1"] });
+  await teamOnly.handler.handle(teamOnly.context(activity({ teamId: "team-1" })));
+  assert.equal(teamOnly.calls.length, 0);
+});
+
+test("동시 중복 activity는 한 번만 처리한다", async () => {
+  const gate = deferred();
+  const harness = createHarness({ qa: { ask: () => gate.promise } });
+  const incoming = activity({ id: "duplicate" });
+
+  await Promise.all([
+    harness.handler.handle(harness.context(incoming)),
+    harness.handler.handle(harness.context(incoming)),
+  ]);
+  assert.equal(harness.calls.length, 1);
+  assert.deepEqual(harness.sent, [{ type: "typing" }]);
+
+  gate.resolve({ answer: "답" });
+  await harness.handler.waitForIdle();
+});
+
+test("outstanding 한도를 넘으면 busy 응답한다", async () => {
+  const gates = [deferred(), deferred(), deferred()];
+  let index = 0;
+  const harness = createHarness({ qa: { ask: () => gates[index++].promise } });
+
+  await Promise.all(["1", "2", "3"].map((id) => (
+    harness.handler.handle(harness.context(activity({ id })))
+  )));
+  await harness.handler.handle(harness.context(activity({ id: "4" })));
+  assert.equal(harness.calls.length, 3);
+  assert.equal(harness.sent.at(-1), BUSY_MESSAGE);
+
+  for (const gate of gates) gate.resolve({ answer: "답" });
+  await harness.handler.waitForIdle();
+});
+
+test("내부 오류 내용은 사용자 응답과 로그에 노출하지 않는다", async () => {
+  const secret = "private-token-value";
+  const harness = createHarness({
+    qa: { ask: async () => { throw new Error(secret); } },
+  });
+
+  await harness.handler.handle(harness.context(activity()));
+  await harness.handler.waitForIdle();
+
+  assert.equal(harness.proactive[0].text, ERROR_MESSAGE);
+  assert.equal(JSON.stringify(harness.proactive).includes(secret), false);
+  assert.equal(harness.logs.join(" ").includes(secret), false);
+});
+
+test("필수 환경과 thread root를 검증한다", () => {
+  assert.throws(() => requiredEnvironment("CLIENT_ID", {}), /CLIENT_ID is required/);
+  assert.throws(() => botCodexEnvironment({ POLICY_BOT_CODEX_HOME: "relative" }), /must be absolute/);
+  assert.throws(() => botCodexEnvironment({
+    HOME: "/home/me",
+    POLICY_BOT_CODEX_HOME: "/home/me/.codex",
+  }), /must not use the personal Codex home/);
+  const isolated = botCodexEnvironment({
+    HOME: "/home/me",
+    POLICY_BOT_CODEX_HOME: "/srv/policy-bot/codex",
+    TEAMS_SECRET: "not-forwarded-by-codexEnvironment",
+  });
+  assert.equal(isolated.HOME, "/srv/policy-bot/codex");
+  assert.equal(isolated.CODEX_HOME, "/srv/policy-bot/codex");
+
+  assert.equal(threadRootMessageId(activity({ replyToId: "90" })), "90");
+  assert.equal(threadRootMessageId(activity()), "100");
+  assert.throws(() => createTeamsMessageHandler({
+    qa: { ask() {} },
+    tenantId: TENANT_ID,
+    service: SERVICE,
+    env: ENV,
+    proactiveSend() {},
+  }), /allowlist is required/);
+});
+
+test("SDK가 삼킨 시작 오류를 호출자에게 반환한다", async () => {
+  const error = new Error("bind failed");
+  const app = {
+    event(name, handler) {
+      assert.equal(name, "error");
+      this.onError = handler;
+    },
+    async start() {
+      this.onError({ error });
+    },
+  };
+  await assert.rejects(startTeamsApp(app, 3978), error);
+});
+
+function createHarness({
+  qa = { ask: async () => ({ answer: "답" }) },
+  allowedUserIds = ["user-aad-1"],
+  allowedTeamIds = [],
+} = {}) {
+  const calls = [];
+  const proactive = [];
+  const sent = [];
+  const logs = [];
+  const handler = createTeamsMessageHandler({
+    qa: { ask: async (input) => (calls.push(input), qa.ask(input)) },
+    tenantId: TENANT_ID,
+    service: SERVICE,
+    env: ENV,
+    allowedUserIds,
+    allowedTeamIds,
+    proactiveSend: async (value) => { proactive.push(value); },
+    logError: (message) => { logs.push(message); },
+  });
+  return {
+    calls,
+    proactive,
+    sent,
+    logs,
+    handler,
+    context: (incoming) => ({
+      activity: incoming,
+      send: async (value) => { sent.push(value); },
+    }),
+  };
+}
+
+function activity({
+  id = "100",
+  tenantId = TENANT_ID,
+  conversationId = "conversation-1",
+  conversationType = "personal",
+  text = "질문",
+  entities = [],
+  replyToId,
+  aadObjectId = "user-aad-1",
+  teamId,
+} = {}) {
+  const value = {
+    type: "message",
+    id,
+    text,
+    replyToId,
+    from: { aadObjectId },
+    recipient: { id: "bot-1" },
+    conversation: { id: conversationId, conversationType },
+    channelData: { tenant: { id: tenantId }, team: teamId ? { id: teamId } : undefined },
+    entities,
+  };
+  value.isRecipientMentioned = () => value.entities.some(
+    (entity) => entity.type === "mention" && entity.mentioned.id === value.recipient.id,
+  );
+  value.stripMentionsText = ({ accountId }) => {
+    let stripped = value.text;
+    for (const entity of value.entities) {
+      if (entity.type === "mention" && entity.mentioned.id === accountId) {
+        stripped = stripped.replace(entity.text, "").trim();
+      }
+    }
+    return { ...value, text: stripped };
+  };
+  return value;
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}

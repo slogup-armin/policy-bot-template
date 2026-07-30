@@ -1,0 +1,236 @@
+import { App } from "@microsoft/teams.apps";
+import { isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { MAX_MESSAGE_BYTES, createPolicyBotQa, portNumber } from "./server.mjs";
+
+const BUSY_MESSAGE = "현재 처리 중인 질문이 많습니다. 잠시 후 다시 시도해 주세요.";
+const EMPTY_MESSAGE = "질문을 입력해 주세요.";
+const ERROR_MESSAGE = "응답 생성에 실패했습니다.";
+const LARGE_MESSAGE = "질문이 너무 깁니다.";
+
+function createTeamsMessageHandler({
+  qa,
+  tenantId,
+  service,
+  env,
+  proactiveSend,
+  allowedUserIds = [],
+  allowedTeamIds = [],
+  maxPending = 3,
+  dedupeTtlMs = 10 * 60_000,
+  maxDedupeEntries = 1_000,
+  now = Date.now,
+  logError = (message) => console.error(message),
+}) {
+  if (!qa?.ask) throw new TypeError("qa.ask is required");
+  if (typeof proactiveSend !== "function") throw new TypeError("proactiveSend is required");
+  for (const [name, value] of Object.entries({ tenantId, service, env })) {
+    if (!String(value || "").trim()) throw new TypeError(`${name} is required`);
+  }
+  if (!Number.isInteger(maxPending) || maxPending < 1) throw new TypeError("invalid maxPending");
+  if (!Number.isInteger(dedupeTtlMs) || dedupeTtlMs < 1) throw new TypeError("invalid dedupeTtlMs");
+  if (!Number.isInteger(maxDedupeEntries) || maxDedupeEntries < 1) {
+    throw new TypeError("invalid maxDedupeEntries");
+  }
+  const allowedUsers = idSet(allowedUserIds, "allowedUserIds");
+  const allowedTeams = idSet(allowedTeamIds, "allowedTeamIds");
+  if (!allowedUsers.size && !allowedTeams.size) throw new TypeError("Teams allowlist is required");
+
+  const recent = new Map();
+  const tasks = new Set();
+  let pending = 0;
+
+  async function handle({ activity, send }) {
+    if (!trustedActivity(activity, tenantId)) return;
+
+    const conversationType = activity.conversation.conversationType;
+    if (!supportedConversation(conversationType)) return;
+    if (conversationType !== "personal" && !activity.isRecipientMentioned()) return;
+    if (!allowedActivity(activity, allowedUsers, allowedTeams)) return;
+
+    const message = normalizedQuestion(activity, conversationType);
+    if (!message) return send(EMPTY_MESSAGE);
+    if (Buffer.byteLength(message, "utf8") > MAX_MESSAGE_BYTES) return send(LARGE_MESSAGE);
+
+    pruneRecent(recent, now());
+    const eventKey = `${tenantId}\u0000${activity.conversation.id}\u0000${activity.id}`;
+    if (recent.has(eventKey)) return;
+    while (recent.size >= maxDedupeEntries) recent.delete(recent.keys().next().value);
+    recent.set(eventKey, now() + dedupeTtlMs);
+
+    if (pending >= maxPending) return send(BUSY_MESSAGE);
+    pending += 1;
+    try {
+      await send({ type: "typing" });
+    } catch (error) {
+      pending -= 1;
+      recent.delete(eventKey);
+      throw error;
+    }
+
+    const target = {
+      conversationId: activity.conversation.id,
+      conversationType,
+      rootMessageId: threadRootMessageId(activity),
+    };
+    const task = answerInBackground({ qa, service, env, message, target, proactiveSend, logError })
+      .finally(() => {
+        pending -= 1;
+        tasks.delete(task);
+      });
+    tasks.add(task);
+  }
+
+  async function waitForIdle() {
+    await Promise.allSettled([...tasks]);
+  }
+
+  return { handle, waitForIdle };
+}
+
+async function answerInBackground({ qa, service, env, message, target, proactiveSend, logError }) {
+  try {
+    const result = await qa.ask({
+      service,
+      env,
+      conversationId: target.conversationId,
+      message,
+    });
+    const answer = String(result?.answer || "").trim();
+    if (!answer) throw new Error("empty answer");
+    await proactiveSend({ ...target, text: answer });
+  } catch {
+    logError("Teams question failed");
+    try {
+      await proactiveSend({ ...target, text: ERROR_MESSAGE });
+    } catch {
+      logError("Teams reply failed");
+    }
+  }
+}
+
+function trustedActivity(activity, tenantId) {
+  return Boolean(
+    activity
+    && activity.type === "message"
+    && activity.id
+    && activity.conversation?.id
+    && activity.recipient?.id
+    && activity.channelData?.tenant?.id === tenantId
+    && typeof activity.isRecipientMentioned === "function"
+    && typeof activity.stripMentionsText === "function",
+  );
+}
+
+function supportedConversation(value) {
+  return value === "personal" || value === "groupChat" || value === "channel";
+}
+
+function allowedActivity(activity, allowedUsers, allowedTeams) {
+  return allowedUsers.has(activity.from?.aadObjectId)
+    || (activity.conversation.conversationType === "channel"
+      && allowedTeams.has(activity.channelData?.team?.id));
+}
+
+function idSet(values, name) {
+  const input = [...values];
+  if (input.some((value) => typeof value !== "string" || !value.trim())) {
+    throw new TypeError(`invalid ${name}`);
+  }
+  return new Set(input.map((value) => value.trim()));
+}
+
+function normalizedQuestion(activity, conversationType) {
+  const source = conversationType === "personal"
+    ? activity
+    : activity.stripMentionsText({ accountId: activity.recipient.id });
+  return String(source?.text || "").trim();
+}
+
+function threadRootMessageId(activity) {
+  return activity.conversation.id.match(/;messageid=([^;]+)/)?.[1]
+    || activity.replyToId
+    || activity.id;
+}
+
+function pruneRecent(recent, time) {
+  for (const [key, expiresAt] of recent) {
+    if (expiresAt <= time) recent.delete(key);
+  }
+}
+
+async function main() {
+  const clientId = requiredEnvironment("CLIENT_ID");
+  const clientSecret = requiredEnvironment("CLIENT_SECRET");
+  const tenantId = requiredEnvironment("TENANT_ID");
+  const service = requiredEnvironment("TEAMS_SERVICE");
+  const env = requiredEnvironment("TEAMS_ENV");
+  const allowedUserIds = commaSeparatedIds(process.env.TEAMS_ALLOWED_USERS);
+  const allowedTeamIds = commaSeparatedIds(process.env.TEAMS_ALLOWED_TEAMS);
+  const qa = await createPolicyBotQa({ codexEnv: botCodexEnvironment() });
+  const app = new App({ clientId, clientSecret, tenantId });
+  const handler = createTeamsMessageHandler({
+    qa,
+    tenantId,
+    service,
+    env,
+    allowedUserIds,
+    allowedTeamIds,
+    proactiveSend: ({ conversationId, conversationType, rootMessageId, text }) => (
+      conversationType === "channel"
+        ? app.reply(conversationId, rootMessageId, text)
+        : app.send(conversationId, text)
+    ),
+  });
+  app.on("message", handler.handle);
+  const port = portNumber(process.env.TEAMS_PORT || "3978");
+  await startTeamsApp(app, port);
+  console.log(`Policy Bot Teams endpoint listening on port ${port}`);
+}
+
+function requiredEnvironment(name, source = process.env) {
+  const value = String(source[name] || "").trim();
+  if (!value) throw new TypeError(`${name} is required`);
+  return value;
+}
+
+function commaSeparatedIds(value) {
+  return String(value || "").split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+function botCodexEnvironment(source = process.env) {
+  const configured = requiredEnvironment("POLICY_BOT_CODEX_HOME", source);
+  if (!isAbsolute(configured)) throw new TypeError("POLICY_BOT_CODEX_HOME must be absolute");
+  const botHome = resolve(configured);
+  if (source.HOME && botHome === resolve(source.HOME, ".codex")) {
+    throw new TypeError("POLICY_BOT_CODEX_HOME must not use the personal Codex home");
+  }
+  return { ...source, HOME: botHome, CODEX_HOME: botHome };
+}
+
+async function startTeamsApp(app, port) {
+  let startupError;
+  app.event("error", ({ error }) => { startupError ||= error; });
+  await app.start(port);
+  if (startupError) throw startupError;
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  main().catch(() => {
+    console.error("Policy Bot Teams server failed to start");
+    process.exitCode = 1;
+  });
+}
+
+export {
+  BUSY_MESSAGE,
+  EMPTY_MESSAGE,
+  ERROR_MESSAGE,
+  LARGE_MESSAGE,
+  botCodexEnvironment,
+  commaSeparatedIds,
+  createTeamsMessageHandler,
+  requiredEnvironment,
+  startTeamsApp,
+  threadRootMessageId,
+};

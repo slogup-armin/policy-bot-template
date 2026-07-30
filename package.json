@@ -5,12 +5,14 @@
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/server.mjs",
+    "start:teams": "node --env-file-if-exists=.env src/teams.mjs",
     "test": "node --test"
   },
   "engines": {
     "node": ">=22.12"
   },
   "dependencies": {
+    "@microsoft/teams.apps": "2.0.14",
     "@openai/codex-sdk": "0.146.0"
   }
 }

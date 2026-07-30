@@ -18,7 +18,8 @@ class CodexTimeoutError extends Error {
 }
 
 function createCodexQa({
-  codex = new Codex(codexClientOptions()),
+  codexEnv = process.env,
+  codex = new Codex(codexClientOptions(codexEnv)),
   repositories,
   sessions,
   timeoutMs = 120_000,
