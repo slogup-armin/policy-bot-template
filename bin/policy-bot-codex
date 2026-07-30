@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+codex_script="${0%/*}/../node_modules/@openai/codex/bin/codex.js"
+if [ "${1:-}" = "exec" ]; then
+  shift
+  exec node "$codex_script" exec --ignore-user-config "$@"
+fi
+exec node "$codex_script" "$@"

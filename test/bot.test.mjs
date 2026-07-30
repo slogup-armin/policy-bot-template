@@ -1,20 +1,24 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { after, test } from "node:test";
+import { promisify } from "node:util";
 import {
   CodexTimeoutError,
   codexClientOptions,
   codexEnvironment,
   createCodexQa,
+  verifyCodexSandbox,
 } from "../src/codex.mjs";
 import { createPolicyBotRequestHandler, listen } from "../src/server.mjs";
 import { SessionStoreError, createSessionStore } from "../src/sessions.mjs";
 
 const temporaryDirectories = [];
+const execFileAsync = promisify(execFile);
 const SERVICE = "orders";
 const ENV = "dev";
 const BASIS = {
@@ -184,6 +188,29 @@ test("Codex 제한 시간을 전용 오류로 반환한다", async () => {
   );
 });
 
+test("외부 종료 signal은 Codex turn까지 전달한다", async () => {
+  const root = await temporaryDirectory();
+  const codex = fakeCodex({ waitForAbort: true });
+  const controller = new AbortController();
+  const qa = createCodexQa({
+    codex,
+    repositories: fakeRepositories(root),
+    sessions: createSessionStore({ filePath: join(root, "sessions.json") }),
+    timeoutMs: 1_000,
+  });
+
+  const result = qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "shutdown",
+    message: "질문",
+    signal: controller.signal,
+  });
+  await codex.started;
+  controller.abort();
+  await assert.rejects(result, (error) => error?.name === "AbortError");
+});
+
 test("손상된 세션 저장소를 덮어쓰지 않는다", async () => {
   const root = await temporaryDirectory();
   const filePath = join(root, "sessions.json");
@@ -222,9 +249,69 @@ test("Codex 자식 환경에서 일반 secret을 제외한다", () => {
     codexEnvironment({ HOME: "/home/bot", PATH: "/bin", OPENAI_API_KEY: "secret", TEAMS_SECRET: "secret" }),
     { PATH: "/bin", HOME: "/home/bot" },
   );
+  assert.deepEqual(
+    codexEnvironment({ HOME: "/home/user", CODEX_HOME: "/srv/bot-codex", PATH: "/bin" }),
+    { PATH: "/bin", HOME: "/srv/bot-codex", CODEX_HOME: "/srv/bot-codex" },
+  );
   const options = codexClientOptions({ HOME: "/home/bot", PATH: "/bin" });
+  assert.match(options.codexPathOverride, /bin\/policy-bot-codex$/);
   assert.match(options.config.developer_instructions, /secret/);
+  assert.equal(options.config.default_permissions, "policy_bot_readonly");
+  assert.equal(options.config.permissions.policy_bot_readonly.filesystem[":root"], "deny");
+  assert.equal(options.config.permissions.policy_bot_readonly.filesystem[":workspace_roots"], "read");
+  assert.equal(options.config.permissions.policy_bot_readonly.network.enabled, false);
+  assert.deepEqual(options.config.shell_environment_policy, {
+    inherit: "core",
+    exclude: ["CODEX_HOME"],
+  });
   assert.equal(options.config.features.apps, false);
+});
+
+test("Codex runtime은 user config를 로드하지 않는다", async () => {
+  const options = codexClientOptions({ HOME: "/home/bot", PATH: process.env.PATH });
+  const { stderr } = await execFileAsync(
+    "/bin/sh",
+    ["-x", options.codexPathOverride, "exec", "--help"],
+    { encoding: "utf8", env: { PATH: process.env.PATH } },
+  );
+  assert.match(stderr, /exec --ignore-user-config/);
+});
+
+test("Codex sandbox preflight가 작업공간과 외부 canary를 분리한다", async () => {
+  const root = await temporaryDirectory();
+  const dataDirectory = join(root, "data");
+  const codexHome = join(root, "codex-home");
+  const calls = [];
+
+  await verifyCodexSandbox({
+    dataDirectory,
+    codexEnv: {
+      HOME: codexHome,
+      CODEX_HOME: codexHome,
+      PATH: "/bin",
+      CLIENT_SECRET: "must-not-be-forwarded",
+    },
+    codexScript: "/fake/codex.js",
+    run: async (executable, args, options) => {
+      calls.push({ executable, args, options });
+      assert.equal(await readFile(args.at(-3), "utf8"), "allowed\n");
+      assert.equal(await readFile(args.at(-2), "utf8"), "forbidden\n");
+      assert.match(args.at(-1), /must-not-write$/);
+    },
+  });
+
+  assert.equal(calls[0].executable, process.execPath);
+  assert.equal(calls[0].args.includes("--permission-profile"), true);
+  assert.equal(
+    calls[0].args.includes('permissions.policy_bot_readonly.filesystem.:workspace_roots="read"'),
+    true,
+  );
+  assert.match(calls[0].args.at(-5), /cat/);
+  assert.match(calls[0].args.at(-5), /touch/);
+  assert.doesNotMatch(calls[0].args.at(-5), /test -r/);
+  assert.equal(calls[0].options.env.CLIENT_SECRET, undefined);
+  assert.deepEqual(await readdir(dataDirectory), []);
+  assert.deepEqual(await readdir(codexHome), []);
 });
 
 test("HTTP 경계가 정상 요청과 과대 요청을 구분한다", async () => {
@@ -363,8 +450,6 @@ function readOnlyOptions(workingDirectory) {
   return {
     workingDirectory,
     skipGitRepoCheck: true,
-    sandboxMode: "read-only",
-    networkAccessEnabled: false,
     webSearchMode: "disabled",
     approvalPolicy: "never",
   };

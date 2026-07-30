@@ -6,7 +6,9 @@ import {
   ERROR_MESSAGE,
   LARGE_MESSAGE,
   botCodexEnvironment,
+  createTeamsShutdown,
   createTeamsMessageHandler,
+  registerHealthRoute,
   requiredEnvironment,
   startTeamsApp,
   threadRootMessageId,
@@ -26,12 +28,14 @@ test("DM 질문을 백그라운드에서 답하고 Teams conversation을 세션 
 
   gate.resolve({ answer: "근거 답변" });
   await harness.handler.waitForIdle();
-  assert.deepEqual(harness.calls, [{
+  const [{ signal, ...call }] = harness.calls;
+  assert(signal instanceof AbortSignal);
+  assert.deepEqual(call, {
     service: SERVICE,
     env: ENV,
     conversationId: "conversation-1",
     message: "정책은?",
-  }]);
+  });
   assert.deepEqual(harness.proactive, [{
     conversationId: "conversation-1",
     conversationType: "personal",
@@ -126,6 +130,42 @@ test("내부 오류 내용은 사용자 응답과 로그에 노출하지 않는�
   assert.equal(harness.logs.join(" ").includes(secret), false);
 });
 
+test("종료 시 진행 질문을 abort하고 새 질문을 받지 않는다", async () => {
+  let observedSignal;
+  const harness = createHarness({
+    qa: {
+      ask: ({ signal }) => {
+        observedSignal = signal;
+        return new Promise((resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+    },
+  });
+
+  await harness.handler.handle(harness.context(activity()));
+  harness.handler.stop();
+  await harness.handler.waitForIdle();
+  await harness.handler.handle(harness.context(activity({ id: "after-stop" })));
+
+  assert.equal(observedSignal.aborted, true);
+  assert.equal(harness.calls.length, 1);
+  assert.deepEqual(harness.proactive, []);
+  assert.deepEqual(harness.logs, []);
+});
+
+test("종료 후 늦게 끝난 Codex 답변을 보내지 않는다", async () => {
+  const gate = deferred();
+  const harness = createHarness({ qa: { ask: () => gate.promise } });
+
+  await harness.handler.handle(harness.context(activity()));
+  harness.handler.stop();
+  gate.resolve({ answer: "늦은 답" });
+  await harness.handler.waitForIdle();
+
+  assert.deepEqual(harness.proactive, []);
+});
+
 test("필수 환경과 thread root를 검증한다", () => {
   assert.throws(() => requiredEnvironment("CLIENT_ID", {}), /CLIENT_ID is required/);
   assert.throws(() => botCodexEnvironment({ POLICY_BOT_CODEX_HOME: "relative" }), /must be absolute/);
@@ -164,6 +204,34 @@ test("SDK가 삼킨 시작 오류를 호출자에게 반환한다", async () => 
     },
   };
   await assert.rejects(startTeamsApp(app, 3978), error);
+});
+
+test("draining health와 종료 순서를 보장한다", async () => {
+  const state = { draining: false };
+  let healthHandler;
+  registerHealthRoute({
+    get(path, handler) {
+      assert.equal(path, "/health");
+      healthHandler = handler;
+    },
+  }, state);
+  assert.deepEqual(healthResponse(healthHandler), { status: 200, body: { ok: true } });
+
+  const calls = [];
+  const shutdown = createTeamsShutdown({
+    app: { async stop() { calls.push("stop"); } },
+    handler: {
+      stop() { calls.push("abort"); },
+      async waitForIdle() { calls.push("idle"); },
+    },
+    state,
+  });
+  const first = shutdown();
+  const second = shutdown();
+  assert.equal(first, second);
+  assert.deepEqual(healthResponse(healthHandler), { status: 503, body: { ok: false } });
+  await first;
+  assert.deepEqual(calls, ["abort", "stop", "idle"]);
 });
 
 function createHarness({
@@ -239,4 +307,25 @@ function deferred() {
   let resolve;
   const promise = new Promise((done) => { resolve = done; });
   return { promise, resolve };
+}
+
+function healthResponse(handler) {
+  const result = {};
+  const response = {
+    set(name, value) {
+      assert.equal(name, "cache-control");
+      assert.equal(value, "no-store");
+      return this;
+    },
+    status(value) {
+      result.status = value;
+      return this;
+    },
+    json(value) {
+      result.body = value;
+      return this;
+    },
+  };
+  handler({}, response);
+  return result;
 }

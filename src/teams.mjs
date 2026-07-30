@@ -1,6 +1,7 @@
-import { App } from "@microsoft/teams.apps";
+import { App, ExpressAdapter } from "@microsoft/teams.apps";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { verifyCodexSandbox } from "./codex.mjs";
 import { MAX_MESSAGE_BYTES, createPolicyBotQa, portNumber } from "./server.mjs";
 
 const BUSY_MESSAGE = "현재 처리 중인 질문이 많습니다. 잠시 후 다시 시도해 주세요.";
@@ -38,9 +39,12 @@ function createTeamsMessageHandler({
 
   const recent = new Map();
   const tasks = new Set();
+  const abortController = new AbortController();
+  let accepting = true;
   let pending = 0;
 
   async function handle({ activity, send }) {
+    if (!accepting) return;
     if (!trustedActivity(activity, tenantId)) return;
 
     const conversationType = activity.conversation.conversationType;
@@ -73,7 +77,16 @@ function createTeamsMessageHandler({
       conversationType,
       rootMessageId: threadRootMessageId(activity),
     };
-    const task = answerInBackground({ qa, service, env, message, target, proactiveSend, logError })
+    const task = answerInBackground({
+      qa,
+      service,
+      env,
+      message,
+      target,
+      proactiveSend,
+      logError,
+      signal: abortController.signal,
+    })
       .finally(() => {
         pending -= 1;
         tasks.delete(task);
@@ -85,21 +98,38 @@ function createTeamsMessageHandler({
     await Promise.allSettled([...tasks]);
   }
 
-  return { handle, waitForIdle };
+  function stop() {
+    accepting = false;
+    abortController.abort();
+  }
+
+  return { handle, stop, waitForIdle };
 }
 
-async function answerInBackground({ qa, service, env, message, target, proactiveSend, logError }) {
+async function answerInBackground({
+  qa,
+  service,
+  env,
+  message,
+  target,
+  proactiveSend,
+  logError,
+  signal,
+}) {
   try {
     const result = await qa.ask({
       service,
       env,
       conversationId: target.conversationId,
       message,
+      signal,
     });
+    if (signal.aborted) return;
     const answer = String(result?.answer || "").trim();
     if (!answer) throw new Error("empty answer");
     await proactiveSend({ ...target, text: answer });
   } catch {
+    if (signal.aborted) return;
     logError("Teams question failed");
     try {
       await proactiveSend({ ...target, text: ERROR_MESSAGE });
@@ -167,8 +197,14 @@ async function main() {
   const env = requiredEnvironment("TEAMS_ENV");
   const allowedUserIds = commaSeparatedIds(process.env.TEAMS_ALLOWED_USERS);
   const allowedTeamIds = commaSeparatedIds(process.env.TEAMS_ALLOWED_TEAMS);
-  const qa = await createPolicyBotQa({ codexEnv: botCodexEnvironment() });
-  const app = new App({ clientId, clientSecret, tenantId });
+  const codexEnv = botCodexEnvironment();
+  const dataDirectory = resolve(process.env.DATA_DIR || "data");
+  await verifyCodexSandbox({ dataDirectory, codexEnv });
+  const qa = await createPolicyBotQa({ codexEnv, dataDirectory });
+  const state = { draining: false };
+  const httpAdapter = new ExpressAdapter();
+  registerHealthRoute(httpAdapter, state);
+  const app = new App({ clientId, clientSecret, tenantId, httpServerAdapter: httpAdapter });
   const handler = createTeamsMessageHandler({
     qa,
     tenantId,
@@ -186,6 +222,15 @@ async function main() {
   const port = portNumber(process.env.TEAMS_PORT || "3978");
   await startTeamsApp(app, port);
   console.log(`Policy Bot Teams endpoint listening on port ${port}`);
+  const shutdown = createTeamsShutdown({ app, handler, state });
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    process.once(signal, () => {
+      void shutdown().catch(() => {
+        console.error("Policy Bot Teams shutdown failed");
+        process.exitCode = 1;
+      });
+    });
+  }
 }
 
 function requiredEnvironment(name, source = process.env) {
@@ -215,6 +260,25 @@ async function startTeamsApp(app, port) {
   if (startupError) throw startupError;
 }
 
+function registerHealthRoute(adapter, state) {
+  adapter.get("/health", (_request, response) => {
+    const ok = !state.draining;
+    response.set("cache-control", "no-store").status(ok ? 200 : 503).json({ ok });
+  });
+}
+
+function createTeamsShutdown({ app, handler, state }) {
+  let shutdown;
+  return () => {
+    if (!shutdown) {
+      state.draining = true;
+      handler.stop();
+      shutdown = Promise.resolve().then(() => app.stop()).then(() => handler.waitForIdle());
+    }
+    return shutdown;
+  };
+}
+
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   main().catch(() => {
     console.error("Policy Bot Teams server failed to start");
@@ -229,7 +293,9 @@ export {
   LARGE_MESSAGE,
   botCodexEnvironment,
   commaSeparatedIds,
+  createTeamsShutdown,
   createTeamsMessageHandler,
+  registerHealthRoute,
   requiredEnvironment,
   startTeamsApp,
   threadRootMessageId,

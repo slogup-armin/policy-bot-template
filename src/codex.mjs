@@ -1,5 +1,14 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { Codex } from "@openai/codex-sdk";
+
+const execFileAsync = promisify(execFile);
+const CODEX_EXECUTABLE = fileURLToPath(new URL("../bin/policy-bot-codex", import.meta.url));
+const PERMISSION_PROFILE = "policy_bot_readonly";
 
 const DEVELOPER_INSTRUCTIONS = `현재 작업공간의 승인 정책과 tracked source만 근거로 질문에 답하라.
 - 정책 질문은 policy 저장소, 구현 질문은 backend·frontend 저장소를 확인한다.
@@ -31,7 +40,7 @@ function createCodexQa({
 
   const queues = new Map();
 
-  function ask({ service, env, conversationId, message }) {
+  function ask({ service, env, conversationId, message, signal }) {
     const scope = {
       service: requiredKeyPart(service, "service"),
       env: requiredKeyPart(env, "env"),
@@ -40,7 +49,10 @@ function createCodexQa({
     const queueKey = scopeKey(scope);
     const previous = queues.get(queueKey) || Promise.resolve();
     // ponytail: scope 전체를 잠근다. 처리량이 필요해지면 immutable checkout별 lock으로 교체한다.
-    const result = previous.then(() => askOnce({ key, message, scope }));
+    const result = previous.then(() => {
+      signal?.throwIfAborted();
+      return askOnce({ key, message, scope, signal });
+    });
     const tail = result.then(() => {}, () => {}).finally(() => {
       if (queues.get(queueKey) === tail) queues.delete(queueKey);
     });
@@ -48,15 +60,13 @@ function createCodexQa({
     return result;
   }
 
-  async function askOnce({ key, message, scope }) {
-    const { basis, workingDirectory } = await repositories.sync(scope);
+  async function askOnce({ key, message, scope, signal }) {
+    const { basis, workingDirectory } = await repositories.sync(scope, { signal });
     const existing = await sessions.get(key);
     const canResume = Boolean(existing) && sameBasis(existing.basis, basis);
     const options = {
       workingDirectory,
       skipGitRepoCheck: true,
-      sandboxMode: "read-only",
-      networkAccessEnabled: false,
       webSearchMode: "disabled",
       approvalPolicy: "never",
     };
@@ -66,12 +76,12 @@ function createCodexQa({
     let rotated = Boolean(existing) && !canResume;
     let turn;
     try {
-      turn = await runTurn(thread, prompt(message, basis), timeoutMs);
+      turn = await runTurn(thread, prompt(message, basis), timeoutMs, signal);
     } catch (error) {
       if (!canResume || !missingThreadError(error)) throw error;
       thread = codex.startThread(options);
       rotated = true;
-      turn = await runTurn(thread, prompt(message, basis), timeoutMs);
+      turn = await runTurn(thread, prompt(message, basis), timeoutMs, signal);
     }
     const answer = String(turn.finalResponse || "").trim();
     if (!answer) throw new Error("Codex returned an empty response");
@@ -93,12 +103,15 @@ function createCodexQa({
   return { ask };
 }
 
-async function runTurn(thread, message, timeoutMs) {
-  const signal = AbortSignal.timeout(timeoutMs);
+async function runTurn(thread, message, timeoutMs, externalSignal) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = externalSignal
+    ? AbortSignal.any([timeoutSignal, externalSignal])
+    : timeoutSignal;
   try {
     return await thread.run(message, { signal });
   } catch (error) {
-    if (signal.aborted && signal.reason?.name === "TimeoutError") {
+    if (timeoutSignal.aborted) {
       throw new CodexTimeoutError(error);
     }
     throw error;
@@ -166,15 +179,37 @@ function codexEnvironment(env = process.env) {
     "TERM",
     "NO_COLOR",
   ];
-  return Object.fromEntries(allowed.flatMap((name) => env[name] ? [[name, env[name]]] : []));
+  const result = Object.fromEntries(
+    allowed.flatMap((name) => env[name] ? [[name, env[name]]] : []),
+  );
+  if (result.CODEX_HOME) result.HOME = result.CODEX_HOME;
+  return result;
 }
 
 function codexClientOptions(env = process.env) {
   // ponytail: 로컬 1단계는 기존 로그인을 재사용한다. Teams 연결 전 전용 CODEX_HOME으로 개인 MCP·session을 격리한다.
   return {
+    codexPathOverride: CODEX_EXECUTABLE,
     env: codexEnvironment(env),
     config: {
       developer_instructions: DEVELOPER_INSTRUCTIONS,
+      default_permissions: PERMISSION_PROFILE,
+      permissions: {
+        [PERMISSION_PROFILE]: {
+          filesystem: {
+            ":root": "deny",
+            ":minimal": "read",
+            ":workspace_roots": "read",
+            ":tmpdir": "deny",
+            ":slash_tmp": "deny",
+          },
+          network: { enabled: false },
+        },
+      },
+      shell_environment_policy: {
+        inherit: "core",
+        exclude: ["CODEX_HOME"],
+      },
       features: {
         apps: false,
         hooks: false,
@@ -186,10 +221,82 @@ function codexClientOptions(env = process.env) {
   };
 }
 
+function permissionConfigArguments() {
+  return [
+    "--config", `default_permissions=${JSON.stringify(PERMISSION_PROFILE)}`,
+    "--config", `permissions.${PERMISSION_PROFILE}.filesystem.:root=\"deny\"`,
+    "--config", `permissions.${PERMISSION_PROFILE}.filesystem.:minimal=\"read\"`,
+    "--config", `permissions.${PERMISSION_PROFILE}.filesystem.:workspace_roots=\"read\"`,
+    "--config", `permissions.${PERMISSION_PROFILE}.filesystem.:tmpdir=\"deny\"`,
+    "--config", `permissions.${PERMISSION_PROFILE}.filesystem.:slash_tmp=\"deny\"`,
+    "--config", `permissions.${PERMISSION_PROFILE}.network.enabled=false`,
+    "--config", `shell_environment_policy.inherit=\"core\"`,
+    "--config", `shell_environment_policy.exclude=[\"CODEX_HOME\"]`,
+  ];
+}
+
+async function verifyCodexSandbox({
+  dataDirectory,
+  codexEnv,
+  codexScript = resolve("node_modules/@openai/codex/bin/codex.js"),
+  run = execFileAsync,
+}) {
+  if (!dataDirectory || !codexEnv?.CODEX_HOME) throw new TypeError("sandbox paths are required");
+  const dataPath = resolve(dataDirectory);
+  const codexHome = resolve(codexEnv.CODEX_HOME);
+  await Promise.all([
+    mkdir(dataPath, { recursive: true, mode: 0o700 }),
+    mkdir(codexHome, { recursive: true, mode: 0o700 }),
+  ]);
+  const workspace = await mkdtemp(join(dataPath, "sandbox-check-"));
+  const forbidden = await mkdtemp(join(codexHome, "sandbox-canary-"));
+  const allowedFile = join(workspace, "allowed.txt");
+  const forbiddenFile = join(forbidden, "forbidden.txt");
+  const writeTarget = join(workspace, "must-not-write");
+  await Promise.all([
+    writeFile(allowedFile, "allowed\n", { mode: 0o600 }),
+    writeFile(forbiddenFile, "forbidden\n", { mode: 0o600 }),
+  ]);
+  try {
+    await run(
+      process.execPath,
+      [
+        codexScript,
+        ...permissionConfigArguments(),
+        "sandbox",
+        "--permission-profile", PERMISSION_PROFILE,
+        "--cd", workspace,
+        "sh", "-c",
+        'cat "$1" >/dev/null 2>&1 && ! cat "$2" >/dev/null 2>&1 && ! cat /proc/1/environ >/dev/null 2>&1 && ! touch "$3" >/dev/null 2>&1',
+        "policy-bot-sandbox",
+        allowedFile,
+        forbiddenFile,
+        writeTarget,
+      ],
+      {
+        cwd: workspace,
+        encoding: "utf8",
+        env: codexEnvironment(codexEnv),
+        maxBuffer: 1024 * 1024,
+        timeout: 15_000,
+      },
+    );
+  } catch {
+    throw new Error("Codex sandbox preflight failed");
+  } finally {
+    await Promise.allSettled([
+      rm(workspace, { recursive: true, force: true }),
+      rm(forbidden, { recursive: true, force: true }),
+    ]);
+  }
+}
+
 export {
   CodexTimeoutError,
   codexClientOptions,
   codexEnvironment,
   createCodexQa,
+  permissionConfigArguments,
   sessionKey,
+  verifyCodexSandbox,
 };

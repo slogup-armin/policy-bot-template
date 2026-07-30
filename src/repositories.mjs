@@ -53,16 +53,20 @@ function createRepositoryManager({
     normalizedProjects.map((project) => [projectKey(project), project]),
   );
 
-  async function sync(input) {
+  async function sync(input, { signal } = {}) {
     const scope = normalizeScope(input);
     const project = projectMap.get(projectKey(scope));
     if (!project) throw new ProjectNotFoundError();
+    const runGitWithSignal = (args, cwd, options = {}) => {
+      signal?.throwIfAborted();
+      return runGitCommand(args, cwd, { ...options, signal });
+    };
 
     try {
       return await syncProject({
         dataDirectory,
         project,
-        runGitCommand,
+        runGitCommand: runGitWithSignal,
       });
     } catch (error) {
       throw new RepositorySyncError(safeFailureCode(error));
@@ -327,13 +331,14 @@ async function isAncestor(ancestor, descendant, repositoryPath, runGitCommand) {
   }
 }
 
-async function runGit(args, cwd, { timeoutMs = 120_000 } = {}) {
+async function runGit(args, cwd, { timeoutMs = 120_000, signal } = {}) {
   try {
     const { stdout } = await execFileAsync("git", args, {
       cwd,
       encoding: "utf8",
       env: gitEnvironment(),
       maxBuffer: 1024 * 1024,
+      signal,
       timeout: timeoutMs,
     });
     return stdout;

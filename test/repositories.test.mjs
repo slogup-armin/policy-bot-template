@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import {
   mkdir,
   mkdtemp,
+  readdir,
   rename,
   rm,
   symlink,
@@ -185,6 +186,38 @@ test("clone 실패는 fail-closed이고 URL을 오류에 노출하지 않는다"
   assert.equal(response.body, '{"ok":false,"error":"repository synchronization failed"}\n');
   assert.doesNotMatch(response.body, new RegExp(marker));
   assert.deepEqual(codex.calls, []);
+});
+
+test("중단된 clone은 임시 경로를 남기지 않는다", async () => {
+  const root = await temporaryDirectory();
+  const dataDirectory = join(root, "data");
+  const controller = new AbortController();
+  const started = deferred();
+  const repositories = createRepositoryManager({
+    dataDirectory,
+    projects: [{
+      ...scope,
+      policy: { url: "https://git.example.com/policy.git", branch: "main" },
+      repositories: [
+        { name: "backend", url: "https://git.example.com/backend.git", branch: "main" },
+      ],
+    }],
+    runGitCommand: async (_args, _cwd, { signal }) => {
+      assert.equal(signal, controller.signal);
+      started.resolve();
+      await new Promise((resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    },
+  });
+
+  const syncing = repositories.sync(scope, { signal: controller.signal });
+  await started.promise;
+  controller.abort();
+  await assert.rejects(syncing, RepositorySyncError);
+
+  const path = join(dataDirectory, "scopes", scopeId(scope.service, scope.env));
+  assert.deepEqual(await readdir(path), []);
 });
 
 test("설정 중복과 URL credential을 거부한다", async () => {
@@ -412,4 +445,10 @@ async function request(handler, { method, url, body }) {
   };
   await handler(input, output);
   return output;
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
 }
