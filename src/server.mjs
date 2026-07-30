@@ -2,6 +2,12 @@ import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CodexTimeoutError, createCodexQa } from "./codex.mjs";
+import {
+  ProjectNotFoundError,
+  RepositorySyncError,
+  createRepositoryManager,
+  loadProjects,
+} from "./repositories.mjs";
 import { SessionStoreError, createSessionStore } from "./sessions.mjs";
 
 const MAX_MESSAGE_BYTES = 8 * 1024;
@@ -25,25 +31,35 @@ function createPolicyBotRequestHandler({ qa }) {
 
     try {
       const body = await readJson(request);
+      const service = requiredText(body.service, "service", 64);
+      const env = requiredText(body.env, "env", 64);
       const conversationId = requiredText(body.conversationId, "conversationId", 256);
       const message = requiredText(body.message, "message", MAX_MESSAGE_BYTES);
-      const result = await qa.ask({ conversationId, message });
+      const result = await qa.ask({ service, env, conversationId, message });
       return sendJson(response, 200, { ok: true, data: result });
     } catch (error) {
       const status = error instanceof RequestError
         ? error.status
-        : error instanceof SessionStoreError
-          ? 503
-          : error instanceof CodexTimeoutError
-            ? 504
-            : 502;
+        : error instanceof ProjectNotFoundError
+          ? 404
+          : error instanceof RepositorySyncError
+            ? 503
+            : error instanceof SessionStoreError
+              ? 503
+              : error instanceof CodexTimeoutError
+                ? 504
+                : 502;
       const message = error instanceof RequestError
         ? error.message
-        : status === 503
-          ? "session storage unavailable"
-          : status === 504
-            ? "Codex timed out"
-            : "Codex request failed";
+        : error instanceof ProjectNotFoundError
+          ? "project not found"
+          : error instanceof RepositorySyncError
+            ? "repository synchronization failed"
+            : status === 503
+              ? "session storage unavailable"
+              : status === 504
+                ? "Codex timed out"
+                : "Codex request failed";
       return sendJson(response, status, { ok: false, error: message });
     }
   };
@@ -113,13 +129,14 @@ class RequestError extends Error {
 
 async function main() {
   const dataDirectory = resolve(process.env.DATA_DIR || "data");
-  const configuredWorkspace = String(process.env.BOT_WORKSPACE_DIR || "").trim();
-  if (!configuredWorkspace) throw new TypeError("BOT_WORKSPACE_DIR is required");
-  const workingDirectory = resolve(configuredWorkspace);
+  const projects = await loadProjects(
+    resolve(process.env.PROJECTS_FILE || "config/projects.json"),
+  );
+  const repositories = createRepositoryManager({ dataDirectory, projects });
   const sessions = createSessionStore({ filePath: join(dataDirectory, "sessions.json") });
   await sessions.initialize();
   const server = createPolicyBotServer({
-    qa: createCodexQa({ sessions, workingDirectory }),
+    qa: createCodexQa({ repositories, sessions }),
   });
   const port = portNumber(process.env.PORT || "5050");
   await listen(server, port);

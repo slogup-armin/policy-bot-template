@@ -10,9 +10,11 @@
 프로젝트 설정에 둘 값:
 
 - `service`, `env`
-- policy 저장소 URL, branch, 문서 경로
+- policy 저장소 URL, branch
 - backend·frontend 저장소 이름, URL, branch
-- 허용 Teams team 또는 사용자 식별자
+
+형식은 [`config/projects.example.json`](../config/projects.example.json)을 따른다.
+실제 `config/projects.json`은 Git에서 제외한다. `service`, `env`, 저장소 이름은 소문자 영문·숫자와 `._-`만 허용한다.
 
 환경 변수나 secret store에 둘 값:
 
@@ -20,24 +22,23 @@
 - Teams app ID, tenant ID, client secret
 - 내부 REST bearer token
 
-Git URL에 credential을 포함하지 않는다. `.env`와 실제 프로젝트 설정은 commit하지 않는다.
+Git URL에 credential을 포함하지 않는다. 운영 원격은 HTTPS 또는 SSH를 사용한다. 임의 Git remote helper protocol은 거부하며, `file:`과 절대 경로는 로컬 테스트에만 사용한다. `.env`와 실제 프로젝트 설정은 commit하지 않는다.
 
-로컬 1단계는 기존 Codex CLI ChatGPT 로그인을 사용한다. Bot의 `.env`에 OpenAI API key를 만들지 않는다. 이 방식은 localhost 테스트 전용이다. Teams 연결 전 보호된 전용 `CODEX_HOME`을 만들고 개인 MCP·plugin 설정을 포함하지 않는다.
+현재 로컬 실행은 기존 Codex CLI ChatGPT 로그인을 사용한다. Bot의 `.env`에 OpenAI API key를 만들지 않는다. 이 방식은 localhost 테스트 전용이다. Teams 연결 전 보호된 전용 `CODEX_HOME`을 만들고 개인 MCP·plugin 설정을 포함하지 않는다.
 
 ## 시작 절차
 
 1. 설정 schema와 중복 `service/env`를 검증한다.
 2. 데이터 디렉터리 권한과 세션 파일을 검증한다.
-3. 각 scope의 clone 존재 여부와 remote URL을 확인한다.
-4. Codex 인증과 Teams 설정의 필수 필드를 확인한다.
-5. HTTP listener를 시작한다.
+3. HTTP listener를 시작한다.
 
-초기 clone은 첫 질문에서 만들 수 있다. 운영 준비 점검에서는 모든 scope를 미리 clone해 인증·용량 문제를 확인한다.
+초기 clone과 Codex 인증 확인은 첫 질문에서 수행된다. 운영 준비 점검에서는 모든 scope를 질문으로 미리 확인해 Git 인증·용량·Codex 로그인 문제를 배포 전에 찾는다.
 
 ## Git 갱신 규칙
 
 - 최초 생성은 빈 임시 경로에 clone한 뒤 최종 경로로 rename한다.
-- 기존 clone은 remote와 branch가 설정값과 같은지 먼저 확인한다.
+- 기존 clone은 worktree root, Git common directory, remote, branch가 설정값과 같은지 먼저 확인한다.
+- scope에 설정되지 않은 파일이나 잔존 저장소가 있으면 답하지 않는다.
 - `fetch` 후 `pull --ff-only`만 허용한다.
 - dirty checkout, rebase, merge, reset, 자동 충돌 해결은 금지한다.
 - 일부 저장소만 갱신된 경우 해당 scope를 실패 상태로 두고 답변하지 않는다.
@@ -48,7 +49,7 @@ Git URL에 credential을 포함하지 않는다. `.env`와 실제 프로젝트 �
 ## 세션 운영
 
 - 세션 저장은 임시 파일 작성, `fsync`, rename 순서로 원자화한다.
-- 1단계에는 자동 만료가 없다. Teams 연결 전 mapping과 Codex thread 기록의 보관 기간을 정한다.
+- 현재 자동 만료가 없다. Teams 연결 전 mapping과 Codex thread 기록의 보관 기간을 정한다.
 - 만료 세션은 thread ID 매핑만 제거한다. Git clone은 제거하지 않는다.
 - 세션 저장소 손상 시 자동 초기화하지 않는다. 원본을 보존하고 서비스 준비 상태를 실패로 표시한다.
 - 사용자 요청이 있으면 해당 대화의 thread 매핑만 삭제한다.
@@ -61,9 +62,10 @@ Git URL에 credential을 포함하지 않는다. `.env`와 실제 프로젝트 �
 | --- | ---: | --- |
 | 질문 길이 | 8 KiB | 실제 정상 질문이 반복 거부될 때 |
 | Codex turn timeout | 120초 | 저장소 규모별 측정 후 |
-| 대화별 대기열 | 실행 1개 + 대기 3개 | Teams 사용 패턴 확인 후 |
-| 전체 Codex 동시 실행 | 4개 | CPU·메모리·rate limit 측정 후 |
-| 세션 만료 | 1단계 미구현 | Teams 연결 전 보관 정책 결정 |
+| scope별 Codex 실행 | 1개 | immutable checkout이 필요해질 때 재설계 |
+| scope별 대기열 | 2단계 제한 없음 | Teams 연결 전 상한 추가 |
+| 전체 Codex 동시 실행 | 2단계 제한 없음 | Teams 연결 전 4개부터 측정 |
+| 세션 만료 | 미구현 | Teams 연결 전 보관 정책 결정 |
 
 물리 호스트와 API 한도에 따라 동시 실행 수는 조정 가능하게 둔다.
 

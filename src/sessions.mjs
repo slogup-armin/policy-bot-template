@@ -23,7 +23,7 @@ function createSessionStore({ filePath }) {
   async function get(key) {
     assertSessionKey(key);
     const record = (await currentState()).sessions[key];
-    return record ? { ...record } : null;
+    return record ? structuredClone(record) : null;
   }
 
   async function set(key, record) {
@@ -94,7 +94,32 @@ function normalizeRecord(value) {
   if (!/^[A-Za-z0-9_-]{1,200}$/.test(threadId) || !Number.isFinite(Date.parse(updatedAt))) {
     throw new TypeError("invalid session record");
   }
-  return { threadId, updatedAt };
+  return { threadId, basis: normalizeBasis(value.basis), updatedAt };
+}
+
+function normalizeBasis(value) {
+  if (value === undefined || value === null) return null;
+  if (!isObject(value) || !commitSha(value.policy) || !isObject(value.repositories)) {
+    throw new TypeError("invalid session basis");
+  }
+  const repositories = Object.entries(value.repositories)
+    .map(([name, commit]) => {
+      if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name) || !commitSha(commit)) {
+        throw new TypeError("invalid session basis");
+      }
+      return [name, commit];
+    })
+    .sort(([left], [right]) => left.localeCompare(right));
+  if (repositories.length === 0) throw new TypeError("invalid session basis");
+  return {
+    policy: value.policy,
+    repositories: Object.fromEntries(repositories),
+  };
+}
+
+function commitSha(value) {
+  return typeof value === "string" &&
+    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 }
 
 function assertSessionKey(value) {

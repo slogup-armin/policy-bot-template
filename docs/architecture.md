@@ -54,7 +54,7 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 
 1. Teams adapter가 tenant와 메시지 크기를 검증한다.
 2. 질문 처리기가 `service/env` 설정과 대화 접근 권한을 확인한다.
-3. 같은 대화의 진행 중 turn이 있으면 뒤에 직렬화한다.
+3. 같은 `service/env`의 진행 중 turn이 있으면 뒤에 직렬화한다. Git 갱신부터 Codex 응답 완료까지 checkout을 고정한다.
 4. 모든 clone을 갱신한다. 하나라도 실패하거나 fast-forward가 아니면 질문을 실행하지 않는다.
 5. 각 저장소의 `HEAD`를 읽어 basis를 만든다.
 6. 저장된 basis가 같으면 `resumeThread(threadId)`, 다르면 새 thread를 사용한다.
@@ -72,6 +72,7 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 | 저장 있음 | basis 동일 | 기존 thread 재개 |
 | 저장 있음 | basis 변경 | 새 thread 시작 후 교체 |
 | turn 실행 중 | 같은 대화 질문 | 앞 turn 종료까지 대기 |
+| turn 실행 중 | 같은 scope의 다른 대화 | basis와 checkout 보호를 위해 앞 turn 종료까지 대기 |
 | 저장 손상 | 모든 질문 | 자동 삭제하지 않고 운영 오류 반환 |
 
 Bot의 `sessions.json`에는 `threadId`, policy commit, 저장소별 commit, `updatedAt`만 둔다. Codex SDK는 thread 재개를 위해 질문·답변 기록을 `CODEX_HOME`에 별도로 보존한다. 세션 매핑이 유실되면 새 thread를 시작한다.
@@ -99,7 +100,7 @@ Codex developer instruction은 다음 계약을 고정한다.
 - Git 자격 증명은 작업공간 밖의 전용 credential helper로 제공한다.
 - 로그에는 질문·답변·사용자 이름을 기록하지 않는다.
 - 내부 REST 테스트 endpoint는 localhost 또는 별도 bearer token으로 제한한다.
-- timeout, 질문 크기, 대화별 queue 길이, 전체 Codex 동시 실행 수를 제한한다.
+- timeout과 질문 크기를 제한한다. Teams 연결 전 queue 길이와 전체 Codex 동시 실행 수도 제한한다.
 - Teams 연결 전 Bot 전용 `CODEX_HOME`을 만들고 개인 MCP·plugin·session과 분리한다.
 
 read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 수 없는 저장소를 같은 scope에 넣지 않는다.
@@ -107,6 +108,7 @@ read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 �
 ## 실패 처리
 
 - Git 갱신 실패: 이전 checkout으로 답하지 않고 `자료 최신화 실패`를 반환한다.
+- 일부 저장소만 갱신된 뒤 실패: basis를 만들지 않고 현재 질문 전체를 실패 처리한다.
 - Codex timeout·rate limit: thread를 교체하지 않고 재시도 가능한 오류를 반환한다.
 - 빈 답변: 실패 처리하고 세션 상태를 갱신하지 않는다.
 - 서버 재시작: 저장된 thread ID와 basis로 재개한다. 재개 실패 시 한 번 새 thread로 대체한다.
@@ -116,5 +118,5 @@ read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 �
 
 - Teams adapter 패키지는 구현 시작 시 현재 Microsoft 공식 지원 상태를 확인해 선택한다.
 - frontend가 여러 저장소인지 단일 저장소인지 실제 `service/env` 매핑을 확인해야 한다.
-- 로컬 1단계는 기존 Codex CLI ChatGPT 로그인을 사용한다. 이 상태는 localhost 테스트 전용이다.
+- 현재 로컬 실행은 기존 Codex CLI ChatGPT 로그인을 사용한다. 이 상태는 localhost 테스트 전용이다.
 - Teams 연결 전에 전용 `CODEX_HOME` 생성·로그인·MCP 비활성화·thread 보관/삭제 절차를 정해야 한다.

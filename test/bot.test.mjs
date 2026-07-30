@@ -15,6 +15,15 @@ import { createPolicyBotRequestHandler, listen } from "../src/server.mjs";
 import { SessionStoreError, createSessionStore } from "../src/sessions.mjs";
 
 const temporaryDirectories = [];
+const SERVICE = "orders";
+const ENV = "dev";
+const BASIS = {
+  policy: "a".repeat(40),
+  repositories: {
+    backend: "b".repeat(40),
+    frontend: "c".repeat(40),
+  },
+};
 
 after(async () => {
   const { rm } = await import("node:fs/promises");
@@ -27,22 +36,33 @@ test("첫 질문을 저장하고 재시작 후 기존 Codex thread를 재개한�
   const firstCodex = fakeCodex();
   const firstQa = createCodexQa({
     codex: firstCodex,
+    repositories: fakeRepositories(root),
     sessions: createSessionStore({ filePath }),
-    workingDirectory: root,
     now: () => new Date("2026-07-30T00:00:00.000Z"),
   });
 
-  const first = await firstQa.ask({ conversationId: "conversation-1", message: "정책은?" });
+  const first = await firstQa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation-1",
+    message: "정책은?",
+  });
   assert.equal(first.resumed, false);
+  assert.deepEqual(first.basis, BASIS);
   assert.deepEqual(firstCodex.calls.map(({ type }) => type), ["start", "run"]);
 
   const secondCodex = fakeCodex();
   const secondQa = createCodexQa({
     codex: secondCodex,
+    repositories: fakeRepositories(root),
     sessions: createSessionStore({ filePath }),
-    workingDirectory: root,
   });
-  const second = await secondQa.ask({ conversationId: "conversation-1", message: "근거는?" });
+  const second = await secondQa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation-1",
+    message: "근거는?",
+  });
 
   assert.equal(second.resumed, true);
   assert.deepEqual(secondCodex.calls.slice(0, 2), [
@@ -50,41 +70,94 @@ test("첫 질문을 저장하고 재시작 후 기존 Codex thread를 재개한�
     { type: "run", id: "thread-1", message: secondCodex.calls[1].message },
   ]);
   assert.match(secondCodex.calls[1].message, /질문:\n근거는\?/);
+  assert.match(secondCodex.calls[1].message, new RegExp(BASIS.policy));
 });
 
-test("같은 대화의 동시 질문을 직렬화한다", async () => {
+test("같은 scope의 동시 질문을 직렬화한다", async () => {
   const root = await temporaryDirectory();
   const codex = fakeCodex({ waitForRelease: true });
   const qa = createCodexQa({
     codex,
+    repositories: fakeRepositories(root),
     sessions: createSessionStore({ filePath: join(root, "sessions.json") }),
-    workingDirectory: root,
   });
 
-  const first = qa.ask({ conversationId: "same", message: "첫 질문" });
+  const first = qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "first",
+    message: "첫 질문",
+  });
   await codex.started;
-  const second = qa.ask({ conversationId: "same", message: "둘째 질문" });
+  const second = qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "second",
+    message: "둘째 질문",
+  });
   assert.equal(codex.calls.filter(({ type }) => type === "run").length, 1);
   codex.release();
   await Promise.all([first, second]);
 
   assert.deepEqual(codex.calls.filter(({ type }) => type === "run").map(({ id }) => id), [
     "thread-1",
-    "thread-1",
+    "thread-2",
   ]);
+});
+
+test("basis가 바뀌면 기존 thread를 재개하지 않는다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({ filePath: join(root, "sessions.json") });
+  const repositories = fakeRepositories(root);
+  await createCodexQa({ codex: fakeCodex(), repositories, sessions }).ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation",
+    message: "첫 질문",
+  });
+
+  repositories.setBasis({
+    ...BASIS,
+    repositories: {
+      ...BASIS.repositories,
+      frontend: "d".repeat(40),
+    },
+  });
+  const codex = fakeCodex();
+  const result = await createCodexQa({ codex, repositories, sessions }).ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation",
+    message: "변경 후 질문",
+  });
+
+  assert.equal(result.resumed, false);
+  assert.equal(result.rotated, true);
+  assert.deepEqual(codex.calls.map(({ type }) => type), ["start", "run"]);
 });
 
 test("사라진 Codex thread는 한 번 새 thread로 교체한다", async () => {
   const root = await temporaryDirectory();
   const filePath = join(root, "sessions.json");
   const sessions = createSessionStore({ filePath });
+  const repositories = fakeRepositories(root);
   const initialCodex = fakeCodex();
-  await createCodexQa({ codex: initialCodex, sessions, workingDirectory: root })
-    .ask({ conversationId: "conversation", message: "첫 질문" });
+  await createCodexQa({ codex: initialCodex, repositories, sessions })
+    .ask({
+      service: SERVICE,
+      env: ENV,
+      conversationId: "conversation",
+      message: "첫 질문",
+    });
 
   const codex = fakeCodex({ missingThreadId: "thread-1" });
-  const result = await createCodexQa({ codex, sessions, workingDirectory: root })
-    .ask({ conversationId: "conversation", message: "후속 질문" });
+  const result = await createCodexQa({ codex, repositories, sessions })
+    .ask({
+      service: SERVICE,
+      env: ENV,
+      conversationId: "conversation",
+      message: "후속 질문",
+    });
 
   assert.equal(result.resumed, false);
   assert.equal(result.rotated, true);
@@ -95,13 +168,18 @@ test("Codex 제한 시간을 전용 오류로 반환한다", async () => {
   const root = await temporaryDirectory();
   const qa = createCodexQa({
     codex: fakeCodex({ waitForAbort: true }),
+    repositories: fakeRepositories(root),
     sessions: createSessionStore({ filePath: join(root, "sessions.json") }),
-    workingDirectory: root,
     timeoutMs: 1,
   });
 
   await assert.rejects(
-    qa.ask({ conversationId: "timeout", message: "질문" }),
+    qa.ask({
+      service: SERVICE,
+      env: ENV,
+      conversationId: "timeout",
+      message: "질문",
+    }),
     CodexTimeoutError,
   );
 });
@@ -114,6 +192,29 @@ test("손상된 세션 저장소를 덮어쓰지 않는다", async () => {
 
   await assert.rejects(store.initialize(), SessionStoreError);
   assert.equal(await readFile(filePath, "utf8"), "not-json\n");
+});
+
+test("잘못된 commit basis가 있는 세션 저장소를 거부한다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.json");
+  await writeFile(filePath, JSON.stringify({
+    version: 1,
+    sessions: {
+      ["a".repeat(64)]: {
+        threadId: "thread-1",
+        basis: {
+          policy: "b".repeat(41),
+          repositories: { backend: "c".repeat(40) },
+        },
+        updatedAt: "2026-07-30T00:00:00.000Z",
+      },
+    },
+  }));
+
+  await assert.rejects(
+    createSessionStore({ filePath }).initialize(),
+    SessionStoreError,
+  );
 });
 
 test("Codex 자식 환경에서 일반 secret을 제외한다", () => {
@@ -138,29 +239,34 @@ test("HTTP 경계가 정상 요청과 과대 요청을 구분한다", async () =
   const chat = await request(handler, {
     method: "POST",
     url: "/api/chat",
-    body: JSON.stringify({ conversationId: "conversation", message: "질문" }),
+    body: chatBody("질문"),
   });
   assert.equal(chat.status, 200);
-  assert.deepEqual(calls, [{ conversationId: "conversation", message: "질문" }]);
+  assert.deepEqual(calls, [{
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation",
+    message: "질문",
+  }]);
 
   const boundary = await request(handler, {
     method: "POST",
     url: "/api/chat",
-    body: JSON.stringify({ conversationId: "conversation", message: "a".repeat(8192) }),
+    body: chatBody("a".repeat(8192)),
   });
   assert.equal(boundary.status, 200);
 
   const messageTooLarge = await request(handler, {
     method: "POST",
     url: "/api/chat",
-    body: JSON.stringify({ conversationId: "conversation", message: "a".repeat(8193) }),
+    body: chatBody("a".repeat(8193)),
   });
   assert.equal(messageTooLarge.status, 400);
 
   const large = await request(handler, {
     method: "POST",
     url: "/api/chat",
-    body: JSON.stringify({ conversationId: "conversation", message: "a".repeat(10 * 1024) }),
+    body: chatBody("a".repeat(10 * 1024)),
   });
   assert.equal(large.status, 413);
 
@@ -170,7 +276,7 @@ test("HTTP 경계가 정상 요청과 과대 요청을 구분한다", async () =
   const timeoutResponse = await request(timedOut, {
     method: "POST",
     url: "/api/chat",
-    body: JSON.stringify({ conversationId: "conversation", message: "질문" }),
+    body: chatBody("질문"),
   });
   assert.equal(timeoutResponse.status, 504);
 });
@@ -185,6 +291,27 @@ async function temporaryDirectory() {
   const path = await mkdtemp(join(tmpdir(), "policy-bot-test-"));
   temporaryDirectories.push(path);
   return path;
+}
+
+function chatBody(message) {
+  return JSON.stringify({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation",
+    message,
+  });
+}
+
+function fakeRepositories(workingDirectory, initialBasis = BASIS) {
+  let basis = structuredClone(initialBasis);
+  return {
+    async sync() {
+      return { workingDirectory, basis: structuredClone(basis) };
+    },
+    setBasis(value) {
+      basis = structuredClone(value);
+    },
+  };
 }
 
 function fakeCodex({ missingThreadId = null, waitForAbort = false, waitForRelease = false } = {}) {

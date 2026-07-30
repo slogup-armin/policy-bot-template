@@ -1,7 +1,7 @@
 # Policy Bot
 
 작성일: 2026-07-30
-상태: 1단계 로컬 REST Q&A 구현 완료
+상태: 2단계 저장소 동기화와 commit basis 구현 완료
 
 ## 목적
 
@@ -20,6 +20,8 @@
 
 ```text
 policy-bot/
+├── config/
+│   └── projects.example.json
 ├── README.md
 ├── docs/
 │   ├── architecture.md
@@ -28,14 +30,16 @@ policy-bot/
 ├── src/
 │   ├── server.mjs
 │   ├── codex.mjs
+│   ├── repositories.mjs
 │   └── sessions.mjs
 ├── test/
-│   └── bot.test.mjs
+│   ├── bot.test.mjs
+│   └── repositories.test.mjs
 ├── package-lock.json
 └── package.json
 ```
 
-Teams와 저장소 동기화는 아직 구현하지 않았다.
+Teams 연결은 아직 구현하지 않았다.
 
 ## 로컬 실행
 
@@ -44,19 +48,26 @@ Node.js 22.12 이상과 로그인된 Codex CLI가 필요하다.
 ```bash
 npm ci
 codex login status
-BOT_WORKSPACE_DIR=/absolute/path/to/git-workspace npm start
+cp config/projects.example.json config/projects.json
+# config/projects.json의 Git URL과 branch 수정
+npm start
 ```
 
 서버는 `127.0.0.1:5050`에만 바인딩된다.
+`PROJECTS_FILE` 기본값은 `config/projects.json`, `DATA_DIR` 기본값은 `data`다.
+실제 프로젝트 설정은 Git에 포함되지 않는다.
 
 ```bash
 curl http://127.0.0.1:5050/health
 curl -X POST http://127.0.0.1:5050/api/chat \
   -H 'content-type: application/json' \
-  -d '{"conversationId":"local-test","message":"이 정책의 근거를 알려줘"}'
+  -d '{"service":"orders","env":"dev","conversationId":"local-test","message":"이 정책의 근거를 알려줘"}'
 ```
 
-세션은 기본적으로 `data/sessions.json`에 저장된다. `DATA_DIR`로 위치를 바꿀 수 있다. OpenAI API key는 만들지 않으며 기존 Codex CLI 로그인을 재사용한다.
+`service`, `env`, 저장소 이름은 소문자 영문·숫자와 `._-`만 사용한다.
+첫 질문에서 `data/scopes/<scope-hash>` 아래 정책·코드 저장소를 clone한다.
+이후 질문은 `fetch`와 `pull --ff-only`가 모두 성공한 commit basis로만 답한다.
+세션은 `data/sessions.json`에 저장된다. OpenAI API key는 만들지 않으며 기존 Codex CLI 로그인을 재사용한다.
 
 현재 실행법은 localhost 개발용이다. 기존 `CODEX_HOME`의 개인 session·MCP 설정을 함께 읽을 수 있으므로 Teams에 노출하지 않는다. Teams 연결 전 Bot 전용 `CODEX_HOME`과 보관 정책을 만든다.
 

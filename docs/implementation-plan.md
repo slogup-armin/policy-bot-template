@@ -50,11 +50,16 @@
 
 ## 2단계: 저장소 동기화와 basis
 
-예정 파일:
+상태: 2026-07-30 완료
+
+파일:
 
 - `config/projects.example.json`
 - `src/repositories.mjs`
 - `test/repositories.test.mjs`
+- `src/codex.mjs`
+- `src/server.mjs`
+- `src/sessions.mjs`
 
 범위:
 
@@ -70,6 +75,14 @@
 - 저장소 하나의 HEAD만 달라져도 thread를 교체한다.
 - dirty checkout, divergent branch, clone 실패를 fail-closed 처리한다.
 - Git URL이나 credential이 오류 응답과 로그에 노출되지 않는다.
+
+2026-07-30 검증 결과:
+
+- `npm test`: 17개 통과
+- 로컬 bare Git 정책·backend·frontend로 최초 clone, 같은 basis resume, frontend HEAD 변경 rotate 성공
+- dirty checkout, divergent branch, 공유 Git common directory, clone 실패에서 Codex 미호출 확인
+- 설정에 없는 잔존 저장소를 거부하고, URL query·fragment credential을 설정 단계에서 차단
+- clone 실패 오류와 HTTP 응답에 Git URL 식별자가 노출되지 않음을 확인
 
 ## 3단계: Teams 연결
 
@@ -128,7 +141,7 @@
 
 ## 구현 전 확인
 
-- [ ] 정책, backend, frontend 원격 Git과 기본 branch
+- [ ] 운영 정책, backend, frontend 원격 Git과 기본 branch
 - [ ] `service/env`별 사용자가 열람 가능한 저장소 범위
 - [ ] Teams tenant, DM·채널 사용 범위
 - [x] 로컬 인증은 기존 Codex CLI ChatGPT 로그인 사용
