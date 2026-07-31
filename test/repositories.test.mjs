@@ -37,7 +37,7 @@ after(async () => {
 
 test("같은 basis는 resume하고 저장소 HEAD 하나가 바뀌면 rotate한다", async () => {
   const fixture = await projectFixture();
-  const sessions = createSessionStore({ filePath: join(fixture.root, "sessions.json") });
+  const sessions = createSessionStore({ filePath: join(fixture.root, "sessions.sqlite") });
 
   const firstCodex = fakeCodex();
   const first = await createCodexQa({
@@ -58,7 +58,7 @@ test("같은 basis는 resume하고 저장소 HEAD 하나가 바뀌면 rotate한�
   const second = await createCodexQa({
     codex: secondCodex,
     repositories: fixture.repositories,
-    sessions: createSessionStore({ filePath: join(fixture.root, "sessions.json") }),
+    sessions: createSessionStore({ filePath: join(fixture.root, "sessions.sqlite") }),
   }).ask(question("같은 기준"));
   assert.equal(second.resumed, true);
   assert.deepEqual(secondCodex.calls.map(({ type }) => type), ["resume", "run"]);
@@ -90,7 +90,7 @@ test("dirty checkout은 Codex 실행 전에 거부한다", async () => {
     createCodexQa({
       codex,
       repositories: fixture.repositories,
-      sessions: createSessionStore({ filePath: join(fixture.root, "sessions.json") }),
+      sessions: createSessionStore({ filePath: join(fixture.root, "sessions.sqlite") }),
     }).ask(question()),
     RepositorySyncError,
   );
@@ -112,7 +112,7 @@ test("diverged checkout을 reset하지 않고 거부한다", async () => {
     createCodexQa({
       codex,
       repositories: fixture.repositories,
-      sessions: createSessionStore({ filePath: join(fixture.root, "sessions.json") }),
+      sessions: createSessionStore({ filePath: join(fixture.root, "sessions.sqlite") }),
     }).ask(question()),
     RepositorySyncError,
   );
@@ -133,7 +133,7 @@ test("공유 Git common directory를 거부한다", async () => {
     createCodexQa({
       codex,
       repositories: fixture.repositories,
-      sessions: createSessionStore({ filePath: join(fixture.root, "sessions.json") }),
+      sessions: createSessionStore({ filePath: join(fixture.root, "sessions.sqlite") }),
     }).ask(question()),
     RepositorySyncError,
   );
@@ -150,7 +150,7 @@ test("설정에 없는 저장소가 scope에 남아 있으면 거부한다", asy
     createCodexQa({
       codex,
       repositories: fixture.repositories,
-      sessions: createSessionStore({ filePath: join(fixture.root, "sessions.json") }),
+      sessions: createSessionStore({ filePath: join(fixture.root, "sessions.sqlite") }),
     }).ask(question()),
     RepositorySyncError,
   );
@@ -166,7 +166,7 @@ test("clone 실패는 fail-closed이고 URL을 오류에 노출하지 않는다"
   const qa = createCodexQa({
     codex,
     repositories: fixture.repositories,
-    sessions: createSessionStore({ filePath: join(fixture.root, "sessions.json") }),
+    sessions: createSessionStore({ filePath: join(fixture.root, "sessions.sqlite") }),
   });
 
   const error = await qa.ask(question()).then(

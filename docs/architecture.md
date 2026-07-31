@@ -43,7 +43,7 @@ DATA_DIR/
 │       └── repositories/
 │           ├── backend/
 │           └── frontend/
-└── sessions.json
+└── sessions.sqlite
 ```
 
 `scope-id`는 정규화한 `service/env`의 해시다. 사용자 입력을 경로에 직접 넣지 않는다. Git credential, `.env`, Codex 인증 파일은 작업공간에 두지 않는다.
@@ -75,9 +75,9 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 | turn 실행 중 | 같은 scope의 다른 대화 | basis와 checkout 보호를 위해 앞 turn 종료까지 대기 |
 | 저장 손상 | 모든 질문 | 자동 삭제하지 않고 운영 오류 반환 |
 
-Bot의 `sessions.json`에는 `threadId`, policy commit, 저장소별 commit, `updatedAt`만 둔다. Codex SDK는 thread 재개를 위해 질문·답변 기록을 `CODEX_HOME`에 별도로 보존한다. 세션 매핑이 유실되면 새 thread를 시작한다.
+Bot의 `sessions.sqlite`에는 `threadId`, policy commit, 저장소별 commit, `updatedAt`만 둔다. 운영 데이터가 없으므로 기존 `sessions.json`을 가져오는 변환 코드는 두지 않는다. Codex SDK는 thread 재개를 위해 질문·답변 기록을 `CODEX_HOME`에 별도로 보존한다. 세션 매핑이 유실되면 새 thread를 시작한다.
 
-다계정, SQLite 대화 원문 저장, 관리자 웹은 다음 개발 범위다. 확정된 흐름과 현재 아키텍처에서의 전환 경계는 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
+다계정, SQLite 대화 원문 저장, 관리자 웹은 다음 개발 범위다. 현재 SQLite는 세션 매핑만 저장한다. 확정된 흐름과 전환 경계는 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
 
 ## 답변 규칙
 

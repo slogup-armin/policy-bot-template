@@ -142,7 +142,7 @@ async function createPolicyBotQa({
 } = {}) {
   const projects = await loadProjects(projectsFile);
   const repositories = createRepositoryManager({ dataDirectory, projects });
-  const sessions = createSessionStore({ filePath: join(dataDirectory, "sessions.json") });
+  const sessions = createSessionStore({ filePath: join(dataDirectory, "sessions.sqlite") });
   await sessions.initialize();
   return createCodexQa({ codexEnv, repositories, sessions });
 }

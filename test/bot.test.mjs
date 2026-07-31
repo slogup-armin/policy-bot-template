@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { after, test } from "node:test";
 import { promisify } from "node:util";
@@ -36,7 +37,7 @@ after(async () => {
 
 test("첫 질문을 저장하고 재시작 후 기존 Codex thread를 재개한다", async () => {
   const root = await temporaryDirectory();
-  const filePath = join(root, "sessions.json");
+  const filePath = join(root, "sessions.sqlite");
   const firstCodex = fakeCodex();
   const firstQa = createCodexQa({
     codex: firstCodex,
@@ -54,6 +55,8 @@ test("첫 질문을 저장하고 재시작 후 기존 Codex thread를 재개한�
   assert.equal(first.resumed, false);
   assert.deepEqual(first.basis, BASIS);
   assert.deepEqual(firstCodex.calls.map(({ type }) => type), ["start", "run"]);
+  assert.equal((await readFile(filePath)).subarray(0, 15).toString(), "SQLite format 3");
+  assert.equal((await stat(filePath)).mode & 0o777, 0o600);
 
   const secondCodex = fakeCodex();
   const secondQa = createCodexQa({
@@ -83,7 +86,7 @@ test("같은 scope의 동시 질문을 직렬화한다", async () => {
   const qa = createCodexQa({
     codex,
     repositories: fakeRepositories(root),
-    sessions: createSessionStore({ filePath: join(root, "sessions.json") }),
+    sessions: createSessionStore({ filePath: join(root, "sessions.sqlite") }),
   });
 
   const first = qa.ask({
@@ -111,7 +114,7 @@ test("같은 scope의 동시 질문을 직렬화한다", async () => {
 
 test("basis가 바뀌면 기존 thread를 재개하지 않는다", async () => {
   const root = await temporaryDirectory();
-  const sessions = createSessionStore({ filePath: join(root, "sessions.json") });
+  const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
   const repositories = fakeRepositories(root);
   await createCodexQa({ codex: fakeCodex(), repositories, sessions }).ask({
     service: SERVICE,
@@ -142,7 +145,7 @@ test("basis가 바뀌면 기존 thread를 재개하지 않는다", async () => {
 
 test("사라진 Codex thread는 한 번 새 thread로 교체한다", async () => {
   const root = await temporaryDirectory();
-  const filePath = join(root, "sessions.json");
+  const filePath = join(root, "sessions.sqlite");
   const sessions = createSessionStore({ filePath });
   const repositories = fakeRepositories(root);
   const initialCodex = fakeCodex();
@@ -173,7 +176,7 @@ test("Codex 제한 시간을 전용 오류로 반환한다", async () => {
   const qa = createCodexQa({
     codex: fakeCodex({ waitForAbort: true }),
     repositories: fakeRepositories(root),
-    sessions: createSessionStore({ filePath: join(root, "sessions.json") }),
+    sessions: createSessionStore({ filePath: join(root, "sessions.sqlite") }),
     timeoutMs: 1,
   });
 
@@ -195,7 +198,7 @@ test("외부 종료 signal은 Codex turn까지 전달한다", async () => {
   const qa = createCodexQa({
     codex,
     repositories: fakeRepositories(root),
-    sessions: createSessionStore({ filePath: join(root, "sessions.json") }),
+    sessions: createSessionStore({ filePath: join(root, "sessions.sqlite") }),
     timeoutMs: 1_000,
   });
 
@@ -213,35 +216,49 @@ test("외부 종료 signal은 Codex turn까지 전달한다", async () => {
 
 test("손상된 세션 저장소를 덮어쓰지 않는다", async () => {
   const root = await temporaryDirectory();
-  const filePath = join(root, "sessions.json");
-  await writeFile(filePath, "not-json\n");
+  const filePath = join(root, "sessions.sqlite");
+  await writeFile(filePath, "not-sqlite\n");
   const store = createSessionStore({ filePath });
 
   await assert.rejects(store.initialize(), SessionStoreError);
-  assert.equal(await readFile(filePath, "utf8"), "not-json\n");
+  assert.equal(await readFile(filePath, "utf8"), "not-sqlite\n");
 });
 
 test("잘못된 commit basis가 있는 세션 저장소를 거부한다", async () => {
   const root = await temporaryDirectory();
-  const filePath = join(root, "sessions.json");
-  await writeFile(filePath, JSON.stringify({
-    version: 1,
-    sessions: {
-      ["a".repeat(64)]: {
-        threadId: "thread-1",
-        basis: {
-          policy: "b".repeat(41),
-          repositories: { backend: "c".repeat(40) },
-        },
-        updatedAt: "2026-07-30T00:00:00.000Z",
-      },
-    },
-  }));
+  const filePath = join(root, "sessions.sqlite");
+  const key = "a".repeat(64);
+  const store = createSessionStore({ filePath });
+  await store.set(key, {
+    threadId: "thread-1",
+    basis: BASIS,
+    updatedAt: "2026-07-30T00:00:00.000Z",
+  });
+  const database = new DatabaseSync(filePath);
+  database.prepare("UPDATE sessions SET basis_json = ? WHERE session_key = ?")
+    .run(JSON.stringify({ ...BASIS, policy: "b".repeat(41) }), key);
+  database.close();
 
   await assert.rejects(
     createSessionStore({ filePath }).initialize(),
     SessionStoreError,
   );
+});
+
+test("지원하지 않는 SQLite schema를 자동 변경하지 않는다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const database = new DatabaseSync(filePath);
+  database.exec("PRAGMA user_version = 2");
+  database.close();
+
+  await assert.rejects(
+    createSessionStore({ filePath }).initialize(),
+    SessionStoreError,
+  );
+  const unchanged = new DatabaseSync(filePath);
+  assert.equal(unchanged.prepare("PRAGMA user_version").get().user_version, 2);
+  unchanged.close();
 });
 
 test("Codex 자식 환경에서 일반 secret을 제외한다", () => {

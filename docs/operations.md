@@ -61,7 +61,9 @@ env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/po
 
 ## 세션 운영
 
-- 세션 저장은 임시 파일 작성, `fsync`, rename 순서로 원자화한다.
+- 세션 매핑은 로컬 persistent volume의 `sessions.sqlite`에 단일 UPSERT로 저장한다. WAL, foreign key 검사, 잠금 대기를 활성화한다.
+- 실행 중인 DB 파일 하나만 복사하지 않는다. 프로세스를 멈추거나 SQLite가 보장하는 백업 절차를 사용한다.
+- 기존 `sessions.json`은 가져오지 않는다. 운영 데이터가 생긴 뒤 schema 변경이 필요할 때만 별도 migration을 만든다.
 - 현재 자동 만료가 없다. Teams 운영 전 mapping과 Codex thread 기록의 보관 기간을 정한다.
 - 만료 세션은 thread ID 매핑만 제거한다. Git clone은 제거하지 않는다.
 - 세션 저장소 손상 시 자동 초기화하지 않는다. 원본을 보존하고 서비스 준비 상태를 실패로 표시한다.
@@ -110,7 +112,7 @@ env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/po
 | Codex 인증 실패 | 전용 인증 상태 확인; Teams에 일반 오류만 반환 |
 | rate limit | 전체 동시 실행 수를 낮추고 재시도 간격 적용 |
 | thread 재개 실패 | 해당 대화만 새 thread로 교체 |
-| sessions.json 손상 | 서비스 중지, 파일 보존, 마지막 정상 백업 또는 수동 복구 |
+| sessions.sqlite 손상 | 서비스 중지, DB와 WAL 파일 보존, 마지막 정상 백업 또는 수동 복구 |
 | Teams 중복 이벤트 | webhook event ID dedupe 상태 확인 |
 | sandbox preflight 실패 | listener를 열지 말고 Docker user namespace·bubblewrap·permission profile 확인 |
 

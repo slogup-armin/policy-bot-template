@@ -109,7 +109,7 @@ SQLite 운영 기본값은 다음과 같다.
 
 ## 6. 기존 코드·외부 응답 정합성 체크
 
-- 현재 `src/sessions.mjs`는 Teams 대화와 `threadId`, basis만 `sessions.json`에 저장한다. 다음 개발에서 SQLite로 이전한 뒤 장기 이중 쓰기는 하지 않는다.
+- `src/sessions.mjs`는 Teams 대화와 `threadId`, basis를 `sessions.sqlite`에 저장한다. 운영 데이터가 없어 `sessions.json` 가져오기는 지원하지 않는다. 질문·답변 원문과 계정 고정은 아직 저장하지 않는다.
 - 현재 `src/codex.mjs`와 운영 환경은 단일 전용 `POLICY_BOT_CODEX_HOME`을 사용한다. 다계정에서는 실행마다 저장된 계정의 홈을 명시해야 한다.
 - `codex-error-analyzer`의 `src/integrations/codex-accounts.mjs`는 계정별 홈 생성과 device login 흐름을 참고할 수 있다. 전역 활성 계정 방식은 대화별 고정에 맞지 않으므로 가져오지 않는다.
 - Teams 중복 event 메모리 처리는 재시작 후 사라진다. 영속 메시지 식별자로 같은 event의 대화와 실행이 중복 생성되지 않게 해야 한다.

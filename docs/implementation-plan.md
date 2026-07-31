@@ -152,18 +152,24 @@
 
 ## 5단계: 다계정과 대화 저장
 
-상태: 설계 초안, 구현 전
+상태: 구현 중. 2026-07-31 세션 매핑 SQLite 전환 완료
 
 상세 흐름: [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)
 
 구현 순서:
 
-1. 계정별 `CODEX_HOME`과 신규 대화의 계정 고정
-2. `sessions.json`을 SQLite 영속 저장으로 교체
+1. 세션 매핑을 신규 SQLite 저장소로 교체 — 완료, `sessions.json` 가져오기 없음
+2. 계정별 `CODEX_HOME`과 신규 대화의 계정 고정
 3. 질문·답변·실행·전달 상태 저장
 4. 계정 로그인·기본 계정 변경과 대화 조회 관리자 웹
 
 SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replica가 동시에 쓰거나 고가용성이 필요해질 때 PostgreSQL로 이전한다. MongoDB와 별도 검색 저장소는 추가하지 않는다.
+
+2026-07-31 1차 검증 결과:
+
+- `npm test`: 전체 33개 통과
+- SQLite 재시작 재개, 파일 권한 `0600`, 물리·논리 손상과 미지원 schema의 fail-closed 확인
+- Docker와 같은 Node 22.23 계열에서 내장 `node:sqlite` CRUD 확인
 
 ## 이번 범위에서 제외
 
