@@ -31,6 +31,7 @@ policy-bot/
 ├── docs/
 │   ├── architecture.md
 │   ├── implementation-plan.md
+│   ├── multi-account-conversation-storage.md
 │   └── operations.md
 ├── src/
 │   ├── server.mjs
@@ -117,6 +118,7 @@ npm test
 
 - [아키텍처](docs/architecture.md)
 - [구현 계획](docs/implementation-plan.md)
+- [다계정과 대화 저장 플로우](docs/multi-account-conversation-storage.md)
 - [운영 기준](docs/operations.md)
 
 ## 기존 시스템과의 경계

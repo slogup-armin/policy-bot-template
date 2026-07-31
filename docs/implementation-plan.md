@@ -1,7 +1,7 @@
 # Policy Bot 구현 계획
 
 작성일: 2026-07-31
-관련 문서: [아키텍처](architecture.md), [운영 기준](operations.md)
+관련 문서: [아키텍처](architecture.md), [운영 기준](operations.md), [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)
 
 ## 성공 기준
 
@@ -150,14 +150,29 @@
 - Docker image pull 단계가 완료되지 않아 image build와 Linux container preflight를 실행하지 못함
 - bubblewrap·user namespace와 Compose 보안 옵션의 호환성 미검증
 
+## 5단계: 다계정과 대화 저장
+
+상태: 설계 초안, 구현 전
+
+상세 흐름: [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)
+
+구현 순서:
+
+1. 계정별 `CODEX_HOME`과 신규 대화의 계정 고정
+2. `sessions.json`을 SQLite 영속 저장으로 교체
+3. 질문·답변·실행·전달 상태 저장
+4. 계정 로그인·기본 계정 변경과 대화 조회 관리자 웹
+
+SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replica가 동시에 쓰거나 고가용성이 필요해질 때 PostgreSQL로 이전한다. MongoDB와 별도 검색 저장소는 추가하지 않는다.
+
 ## 이번 범위에서 제외
 
 - 정책 변경·commit·push
-- 웹 관리 UI
+- 웹 관리 UI와 다계정은 1~4단계 범위에서 제외하고 5단계로 이관
 - RAG·vector database
 - Agents SDK·multi-agent handoff
 - 여러 replica와 Redis
-- 별도 DB에 대화 원문 복제 저장. Codex SDK thread 기록은 `CODEX_HOME`에 보존된다.
+- SQLite 대화 원문 저장은 1~4단계 범위에서 제외하고 5단계로 이관. 현재 Codex SDK thread 기록은 `CODEX_HOME`에 보존된다.
 - 변경 알림과 예약 동기화
 
 문서량이나 응답 지연이 실제 한계에 도달했을 때만 검색 인덱스나 요약 계층을 추가한다.

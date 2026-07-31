@@ -1,7 +1,7 @@
 # Policy Bot 운영 기준
 
 작성일: 2026-07-31
-관련 문서: [아키텍처](architecture.md), [구현 계획](implementation-plan.md)
+관련 문서: [아키텍처](architecture.md), [구현 계획](implementation-plan.md), [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)
 
 ## 설정 계약
 
@@ -132,5 +132,5 @@ env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/po
 - 실제 private 저장소·Codex·Teams 요청 서명·응답 E2E
 - Docker image build와 Linux container sandbox preflight
 - 실제 운영 세션 만료와 동시 실행 수는 부하 측정이 필요하다.
-- 감사 목적으로 질문·답변 보관이 필요하면 보관 기간, 접근 권한, 개인정보 처리를 별도 결정해야 한다.
+- 5단계에서 질문·답변을 SQLite에 저장한다. 구현 전 보관 기간, 접근 권한, 개인정보 처리를 확정해야 한다.
 - 정책 Push 직후 알림이나 선제 동기화는 Q&A 안정화 후 필요성을 판단한다.
