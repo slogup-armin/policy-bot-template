@@ -22,13 +22,15 @@
 - Teams app ID, tenant ID, client secret
 - Teams 고정 `service/env`, 허용 사용자·팀 ID
 - 개인 홈과 다른 절대 경로의 `POLICY_BOT_CODEX_HOME`
-- 신규 대화의 기본 계정 `POLICY_BOT_CODEX_ACCOUNT_ID`
+- 새 SQLite의 최초 기본 계정 `POLICY_BOT_CODEX_ACCOUNT_ID`
+- 관리자 listener의 `POLICY_BOT_ADMIN_HOST`, `POLICY_BOT_ADMIN_PORT`
+- 32바이트 이상 관리자 secret `POLICY_BOT_ADMIN_TOKEN`
 
 Git URL에 credential을 포함하지 않는다. 운영 원격은 HTTPS 또는 SSH를 사용한다. 임의 Git remote helper protocol은 거부하며, `file:`과 절대 경로는 로컬 테스트에만 사용한다. `.env`와 실제 프로젝트 설정은 commit하지 않는다.
 
 현재 REST 로컬 실행은 기존 Codex CLI ChatGPT 로그인을 사용한다. Bot의 `.env`에 OpenAI API key를 만들지 않는다. Teams 실행은 보호된 전용 `CODEX_HOME` root를 요구하고 개인 Codex 홈을 거부한다. runtime wrapper는 `codex exec --ignore-user-config`와 file credential store를 강제하고, 대화에 고정된 계정의 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`만 사용한다.
 
-전용 로그인은 현재 수동 절차다.
+최초 기본 계정 로그인은 현재 수동 절차다.
 
 ```bash
 codex_root=/absolute/path/to/policy-bot-codex-home
@@ -38,18 +40,36 @@ env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" 
 env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" codex --config 'cli_auth_credentials_store="file"' login status
 ```
 
-추가 계정 홈은 `<POLICY_BOT_CODEX_HOME>/policy-bot-account-homes/<account-id>`다. 해당 홈에서 같은 방식으로 로그인한 뒤 `.env`의 `POLICY_BOT_CODEX_ACCOUNT_ID`를 바꾸고 재시작한다. 시작 검증이 성공해야 SQLite 기본 계정이 바뀐다. 기존 대화는 원래 계정을 유지한다.
+`POLICY_BOT_CODEX_ACCOUNT_ID`는 `sessions.sqlite` 생성 시에만 사용한다. 이후 기본 계정은 관리자 웹에서 바꾸며 재시작 후에도 SQLite 값이 유지된다. 기존 대화는 원래 계정을 유지한다.
 
-자동 로그인 bootstrap은 아직 없다. REST endpoint는 `127.0.0.1`에만 바인딩하며 외부 공개를 지원하지 않는다.
+최초 기본 계정 bootstrap은 아직 수동이다. 추가 계정은 관리자 웹의 device login을 사용한다. 기존 ID 재로그인은 다른 ChatGPT 계정으로 교체될 위험이 있어 막으며 새 ID를 사용한다.
+
+## 관리자 웹
+
+관리자 token을 생성해 secret store 또는 `.env`에 넣고 프로세스를 시작한다.
+
+```bash
+openssl rand -hex 32
+# POLICY_BOT_ADMIN_TOKEN=<출력값>
+```
+
+토큰이 없으면 관리자 listener를 시작하지 않는다. 로컬은 `http://127.0.0.1:5051/admin`을 연다. Compose는 container에서 `0.0.0.0:5051`로 듣지만 host의 `127.0.0.1`에만 publish한다. 관리자 API는 loopback Host, bearer token, mutation header와 same-origin을 모두 검사한다. 토큰은 URL·SQLite·브라우저 저장소에 남지 않는다. 기본 계정 지정과 `draining` 계정의 배정 재개 직전에 로그인·sandbox를 다시 검사하며 실패하면 상태를 바꾸지 않는다.
+
+관리자 토큰 하나가 다음 권한을 모두 가진다.
+
+- 추가 계정 device login
+- `ready/draining`과 기본 계정 변경
+- Teams conversation ID, 질문·답변 원문 조회
+
+운영 공유 전 SSO와 관리·열람 역할을 분리한다.
 
 ## 시작 절차
 
 1. 설정 schema와 중복 `service/env`를 검증한다.
-2. 신규 기본 계정의 로그인과 sandbox를 먼저 검증한다.
-3. 데이터 디렉터리와 세션 파일을 열어 기존 계정 고정을 검증한다.
-4. 기존 대화에 연결된 실행 가능한 계정의 로그인과 sandbox를 검증한다.
-5. 기본 계정을 transaction으로 갱신한다.
-6. Teams HTTP listener를 시작한다.
+2. 데이터 디렉터리와 세션 파일을 열어 기본 계정과 기존 계정 고정을 읽는다.
+3. 저장된 기본 계정과 기존 대화에 연결된 실행 가능한 계정의 로그인·sandbox를 검증한다.
+4. 관리자 token이 있으면 관리자 listener를 시작한다.
+5. Teams HTTP listener를 시작한다.
 
 초기 clone은 첫 질문에서 수행된다. private Git credential과 전용 Codex 로그인 자동 bootstrap은 아직 없으며 실제 private 저장소 E2E도 실행하지 않았다.
 
@@ -113,7 +133,8 @@ env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" 
 | --- | --- |
 | Git 인증 실패 | credential helper를 수정하고 수동 sync 확인 |
 | fast-forward 불가 | 원격 branch와 설정을 확인; reset 금지 |
-| Codex 인증 실패 | 고정 계정 홈에서 재로그인; 다른 계정으로 자동 전환하지 않음 |
+| 고정 계정 인증 실패 | 기존 대화는 실패 유지; 같은 ID 재로그인·계정 재배정 구현 전 수동 인증 교체 금지 |
+| 추가 계정 로그인 실패 | 같은 미사용 ID로 재시도; 기존 고정 계정은 새 ID로 연결 |
 | rate limit | 전체 동시 실행 수를 낮추고 재시도 간격 적용 |
 | thread 재개 실패 | 해당 대화만 새 thread로 교체 |
 | sessions.sqlite 손상 | 서비스 중지, DB와 WAL 파일 보존, 마지막 정상 백업 또는 수동 복구 |
@@ -122,7 +143,7 @@ env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" 
 
 ## 종료 절차
 
-`SIGTERM`·`SIGINT` 수신 시 health는 503을 반환하고 새 질문을 받지 않는다. 진행 중 Git 자식 프로세스와 Codex turn을 abort하고 Teams listener를 닫은 뒤 백그라운드 작업 종료를 기다린다. Compose 종료 유예는 130초다.
+`SIGTERM`·`SIGINT` 수신 시 health는 503을 반환하고 새 질문을 받지 않는다. 진행 중 Git 자식 프로세스, Codex turn, device login을 abort하고 Teams·관리자 listener를 닫은 뒤 백그라운드 작업 종료를 기다린다. Compose 종료 유예는 130초다.
 
 ## 배포와 롤백
 
@@ -139,4 +160,5 @@ env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" 
 - Docker image build와 Linux container sandbox preflight
 - 실제 운영 세션 만료와 동시 실행 수는 부하 측정이 필요하다.
 - 질문·답변은 SQLite에 저장된다. 실제 Teams 운영 전 보관 기간, 접근 권한, 개인정보 처리를 확정해야 한다.
+- 관리자 token은 임시 단일 역할이다. 운영 공유 전 SSO와 관리·원문 열람 권한을 분리해야 한다.
 - 정책 Push 직후 알림이나 선제 동기화는 Q&A 안정화 후 필요성을 판단한다.

@@ -197,6 +197,8 @@ test("기본 계정을 바꿔도 기존 대화는 원래 Codex 계정을 재개�
 
   const secondSessions = createSessionStore({ filePath, defaultAccountId: "account-b" });
   await secondSessions.initialize();
+  await secondSessions.registerAccount("account-b");
+  await secondSessions.setAccountStatus("account-b", "ready");
   await secondSessions.setDefaultAccount("account-b");
   const secondQa = createCodexQa({
     codexForAccount,
@@ -225,9 +227,63 @@ test("기본 계정을 바꿔도 기존 대화는 원래 Codex 계정을 재개�
     { conversationId: "new", accountId: "account-b" },
   ]);
   assert.deepEqual(await secondSessions.listAccounts(), [
-    { id: "account-a", status: "ready", isDefault: false, isBound: true },
-    { id: "account-b", status: "ready", isDefault: true, isBound: true },
+    {
+      id: "account-a", status: "ready", isDefault: false, conversationCount: 1, isBound: true,
+    },
+    {
+      id: "account-b", status: "ready", isDefault: true, conversationCount: 1, isBound: true,
+    },
   ]);
+
+  const firstPage = await secondSessions.listConversations({ limit: 1 });
+  const secondPage = await secondSessions.listConversations({ limit: 1, ...firstPage.nextCursor });
+  assert.equal(firstPage.total, 2);
+  assert.deepEqual(new Set([...firstPage.items, ...secondPage.items]
+    .map(({ conversationId }) => conversationId)),
+    new Set(["existing", "new"]));
+  const conversationKey = sessionKey({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "existing",
+  });
+  const detail = await secondSessions.getConversation(conversationKey, { limit: 1 });
+  const earlier = await secondSessions.getConversation(conversationKey, {
+    limit: 1,
+    beforeTurnId: detail.turns.nextBeforeTurnId,
+  });
+  assert.equal(detail.accountId, "account-a");
+  assert.equal(detail.turns.total, 2);
+  assert.deepEqual([...detail.turns.items, ...earlier.turns.items]
+    .map(({ question }) => question), ["후속 질문", "첫 질문"]);
+  assert.equal(Object.hasOwn(detail.turns.items[0], "threadId"), false);
+  assert.equal(Object.hasOwn(detail.turns.items[0], "basis"), false);
+});
+
+test("계정 상태와 기본 계정 불변식을 transaction으로 지킨다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({
+    filePath: join(root, "sessions.sqlite"),
+    defaultAccountId: "account-a",
+  });
+  await sessions.initialize();
+
+  assert.deepEqual(await sessions.registerAccount("account-b"), {
+    id: "account-b", status: "reauth_required", isDefault: false,
+  });
+  await sessions.setAccountStatus("account-b", "ready");
+  await assert.rejects(sessions.setAccountStatus("account-a", "draining"), SessionStoreError);
+  await sessions.setDefaultAccount("account-b");
+  await sessions.setAccountStatus("account-a", "draining");
+
+  assert.deepEqual(await sessions.listAccounts(), [
+    {
+      id: "account-a", status: "draining", isDefault: false, conversationCount: 0, isBound: false,
+    },
+    {
+      id: "account-b", status: "ready", isDefault: true, conversationCount: 0, isBound: false,
+    },
+  ]);
+  await assert.rejects(sessions.setDefaultAccount("missing"), SessionStoreError);
 });
 
 test("사용 불가 계정에 고정된 대화를 다른 계정으로 넘기지 않는다", async () => {
@@ -577,7 +633,7 @@ test("계정별 Codex 로그인 상태를 secret 없이 검사한다", async () 
     && !String(error.cause || "").includes("secret"));
 });
 
-test("기존 고정 계정 preflight 실패 시 SQLite 기본값을 바꾸지 않는다", async () => {
+test("저장된 기본 계정 preflight 실패 시 env 값으로 덮어쓰지 않는다", async () => {
   const root = await temporaryDirectory();
   const dataDirectory = join(root, "data");
   const filePath = join(dataDirectory, "sessions.sqlite");
@@ -624,8 +680,8 @@ test("기존 고정 계정 preflight 실패 시 SQLite 기본값을 바꾸지 �
     sandboxPreflight: async () => { sandboxCalls += 1; },
   }), /not logged in/);
 
-  assert.deepEqual(loginCalls, ["account-b", "account-a"]);
-  assert.equal(sandboxCalls, 1);
+  assert.deepEqual(loginCalls, ["account-a"]);
+  assert.equal(sandboxCalls, 0);
   const database = new DatabaseSync(filePath);
   assert.deepEqual(
     database.prepare("SELECT account_id, is_default FROM accounts").all()

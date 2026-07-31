@@ -154,33 +154,35 @@
 
 ## 5단계: 다계정과 대화 저장
 
-상태: 구현 중. 2026-07-31 계정별 홈·대화 고정과 질문·답변·실행 상태 저장 완료
+상태: 2026-07-31 관리자 웹 MVP까지 완료
 
 상세 흐름: [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)
 
 구현 순서:
 
 1. 세션 매핑을 신규 SQLite 저장소로 교체 — 완료, `sessions.json` 가져오기 없음
-2. 계정별 `CODEX_HOME`과 신규 대화의 계정 고정 — 완료, env로 기본 계정 변경
+2. 계정별 `CODEX_HOME`과 신규 대화의 계정 고정 — 완료, SQLite 기본 계정 유지
 3. 질문·답변·실행 상태 저장 — 완료, Teams 전달 상태는 미구현
-4. device login·계정 상태/기본값 변경과 대화 조회 관리자 웹
+4. device login·계정 상태/기본값 변경과 대화 조회 관리자 웹 — 완료
 
 SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replica가 동시에 쓰거나 고가용성이 필요해질 때 PostgreSQL로 이전한다. MongoDB와 별도 검색 저장소는 추가하지 않는다.
 
-2026-07-31 3차 검증 결과:
+2026-07-31 4차 검증 결과:
 
-- `npm test`: 전체 40개 통과
+- `npm test`: 전체 47개 통과
 - 기본 계정 A→B 변경 후 기존 대화는 A thread 재개, 신규 대화는 B 사용 확인
 - 계정별 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`, client cache, 로그인 preflight 확인
 - 사용 불가 고정 계정의 자동 failover 금지와 실패 기록 확인
 - SQLite 재시작 재개, 성공·timeout·종료 실패 기록, 저장 실패 시 Codex 미호출 확인
 - 파일 권한 `0600`, 물리·논리 손상과 미지원 schema의 fail-closed 확인
 - Docker와 같은 Node 22.23 계열에서 내장 `node:sqlite` CRUD 확인
+- app-server device login 완료·취소·검증 실패와 secret 미노출 확인
+- 관리자 token·loopback·same-origin 경계, 계정 변경, 대화 목록·상세 확인
 
 ## 이번 범위에서 제외
 
 - 정책 변경·commit·push
-- device login·계정 상태/기본값 변경과 대화 조회 관리자 웹은 다음 작업
+- 기존 계정 ID 재로그인, 계정 삭제, 관리자 SSO·역할 분리
 - RAG·vector database
 - Agents SDK·multi-agent handoff
 - 여러 replica와 Redis

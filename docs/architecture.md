@@ -12,6 +12,9 @@ Teams 사용자의 질문을 승인 정책과 현재 backend·frontend 코드로
 ```mermaid
 flowchart LR
   U["Teams 사용자"] --> T["Teams webhook"]
+  M["관리자"] --> W["loopback 관리자 웹"]
+  W --> S
+  W --> L["Codex device login"]
   T --> A["질문 처리기"]
   A --> R["Git 동기화"]
   R --> P["정책 clone"]
@@ -30,6 +33,8 @@ flowchart LR
 - Git 동기화: 앱 전용 clone을 `fetch`와 `pull --ff-only`로 최신화한다.
 - 세션 저장소: Codex 계정, Teams 대화, Codex thread, 조회 기준 commit을 연결한다.
 - Codex SDK: 대화에 고정된 계정 홈으로 세 저장소를 같은 읽기 전용 작업공간에서 탐색한다.
+- 관리자 웹: 별도 loopback 포트에서 bearer token 인증 후 계정과 대화를 관리한다. 같은 SQLite를 백엔드 API로만 읽는다.
+- Device login: Codex app-server의 `chatgptDeviceCode` RPC를 사용하고 성공 후 로그인·sandbox 검증을 통과한 계정만 `ready`로 바꾼다.
 
 Agents SDK와 Codex MCP server는 첫 버전에 넣지 않는다. 단일 Codex 역할로 충분하다.
 
@@ -80,7 +85,7 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 
 Bot의 `sessions.sqlite`에는 계정 ID·상태·기본값, 대화의 `service/env/conversationId`와 고정 계정, 질문·답변, 실행 상태, 당시 thread ID·basis와 현재 세션 매핑을 둔다. 인증정보는 저장하지 않는다. 운영 데이터가 없으므로 기존 `sessions.json`과 개발용 SQLite v2를 변환하지 않는다. Codex SDK도 thread 재개를 위해 질문·답변 기록을 계정별 `CODEX_HOME`에 별도로 보존한다.
 
-계정 로그인·상태 변경 관리자 웹, 대화 조회, Teams 메시지 ID·전달 상태는 다음 개발 범위다. 확정된 흐름과 전환 경계는 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
+관리자 웹은 계정 추가, `ready/draining`, 기본 계정, 대화 목록·원문 조회를 제공한다. 기존 ID 재로그인, 계정 삭제, Teams 메시지 ID·전달 상태는 다음 범위다. 확정된 흐름과 전환 경계는 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
 
 ## 답변 규칙
 
@@ -109,6 +114,7 @@ Codex developer instruction은 다음 계약을 고정한다.
 - 내부 REST 테스트 endpoint는 localhost에만 바인딩한다.
 - timeout과 질문 크기를 제한하고 프로세스의 Teams 처리 중 요청은 3건까지만 받는다.
 - Bot 전용 `CODEX_HOME` root를 요구하고 개인 Codex 홈을 거부한다. 추가 계정은 root 아래 결정적 하위 경로로 분리한다.
+- 관리자 API는 loopback Host, 32바이트 이상 bearer token, mutation 전용 header와 same-origin을 요구한다. 토큰은 프로세스 환경 외에 저장하지 않는다.
 
 read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 수 없는 저장소를 같은 scope에 넣지 않는다.
 
@@ -133,3 +139,4 @@ read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 �
 
 - frontend가 여러 저장소인지 단일 저장소인지 실제 `service/env` 매핑을 확인해야 한다.
 - 계정 재로그인·비활성화·삭제와 thread 보관/삭제 절차를 정해야 한다.
+- 관리자 SSO·역할 분리와 대화 보존·삭제 정책을 정해야 한다. 현재 관리자 토큰 하나가 계정 관리와 원문 열람을 모두 허용한다.

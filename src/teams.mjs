@@ -1,7 +1,8 @@
 import { App, ExpressAdapter } from "@microsoft/teams.apps";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { MAX_MESSAGE_BYTES, createPolicyBotQa, portNumber } from "./server.mjs";
+import { startAdminServer } from "./admin.mjs";
+import { MAX_MESSAGE_BYTES, createPolicyBotRuntime, portNumber } from "./server.mjs";
 
 const BUSY_MESSAGE = "현재 처리 중인 질문이 많습니다. 잠시 후 다시 시도해 주세요.";
 const EMPTY_MESSAGE = "질문을 입력해 주세요.";
@@ -198,36 +199,50 @@ async function main() {
   const allowedTeamIds = commaSeparatedIds(process.env.TEAMS_ALLOWED_TEAMS);
   const codexEnv = botCodexEnvironment();
   const dataDirectory = resolve(process.env.DATA_DIR || "data");
-  const qa = await createPolicyBotQa({ codexEnv, dataDirectory, preflightCodex: true });
-  const state = { draining: false };
-  const httpAdapter = new ExpressAdapter();
-  registerHealthRoute(httpAdapter, state);
-  const app = new App({ clientId, clientSecret, tenantId, httpServerAdapter: httpAdapter });
-  const handler = createTeamsMessageHandler({
-    qa,
-    tenantId,
-    service,
-    env,
-    allowedUserIds,
-    allowedTeamIds,
-    proactiveSend: ({ conversationId, conversationType, rootMessageId, text }) => (
-      conversationType === "channel"
-        ? app.reply(conversationId, rootMessageId, text)
-        : app.send(conversationId, text)
-    ),
-  });
-  app.on("message", handler.handle);
-  const port = portNumber(process.env.TEAMS_PORT || "3978");
-  await startTeamsApp(app, port);
-  console.log(`Policy Bot Teams endpoint listening on port ${port}`);
-  const shutdown = createTeamsShutdown({ app, handler, state });
-  for (const signal of ["SIGTERM", "SIGINT"]) {
-    process.once(signal, () => {
-      void shutdown().catch(() => {
-        console.error("Policy Bot Teams shutdown failed");
-        process.exitCode = 1;
-      });
+  const runtime = await createPolicyBotRuntime({ codexEnv, dataDirectory, preflightCodex: true });
+  let admin;
+  let app;
+  try {
+    admin = await startAdminServer({
+      accountEnvironment: runtime.accountEnvironment,
+      dataDirectory,
+      sessions: runtime.sessions,
+      verifyAccount: runtime.verifyAccount,
     });
+    const state = { draining: false };
+    const httpAdapter = new ExpressAdapter();
+    registerHealthRoute(httpAdapter, state);
+    app = new App({ clientId, clientSecret, tenantId, httpServerAdapter: httpAdapter });
+    const handler = createTeamsMessageHandler({
+      qa: runtime.qa,
+      tenantId,
+      service,
+      env,
+      allowedUserIds,
+      allowedTeamIds,
+      proactiveSend: ({ conversationId, conversationType, rootMessageId, text }) => (
+        conversationType === "channel"
+          ? app.reply(conversationId, rootMessageId, text)
+          : app.send(conversationId, text)
+      ),
+    });
+    app.on("message", handler.handle);
+    const port = portNumber(process.env.TEAMS_PORT || "3978");
+    await startTeamsApp(app, port);
+    console.log(`Policy Bot Teams endpoint listening on port ${port}`);
+    if (admin) console.log(`Policy Bot admin endpoint listening on port ${admin.port}`);
+    const shutdown = createTeamsShutdown({ admin, app, handler, state });
+    for (const signal of ["SIGTERM", "SIGINT"]) {
+      process.once(signal, () => {
+        void shutdown().catch(() => {
+          console.error("Policy Bot Teams shutdown failed");
+          process.exitCode = 1;
+        });
+      });
+    }
+  } catch (error) {
+    await Promise.allSettled([app?.stop(), admin?.stop()]);
+    throw error;
   }
 }
 
@@ -265,13 +280,15 @@ function registerHealthRoute(adapter, state) {
   });
 }
 
-function createTeamsShutdown({ app, handler, state }) {
+function createTeamsShutdown({ admin, app, handler, state }) {
   let shutdown;
   return () => {
     if (!shutdown) {
       state.draining = true;
       handler.stop();
-      shutdown = Promise.resolve().then(() => app.stop()).then(() => handler.waitForIdle());
+      shutdown = Promise.resolve()
+        .then(() => Promise.all([app.stop(), admin?.stop()]))
+        .then(() => handler.waitForIdle());
     }
     return shutdown;
   };

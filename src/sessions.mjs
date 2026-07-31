@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { normalizeCodexAccountId } from "./accounts.mjs";
 
 const SCHEMA_VERSION = 3;
+const ACCOUNT_STATUSES = new Set(["ready", "draining", "reauth_required", "disabled"]);
 
 class SessionStoreError extends Error {
   constructor(message, cause) {
@@ -128,10 +129,50 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
   async function listAccounts() {
     try {
       return (await connection()).prepare(`SELECT a.account_id, a.status, a.is_default,
-          EXISTS(SELECT 1 FROM conversations c WHERE c.account_id = a.account_id) AS is_bound
-        FROM accounts a ORDER BY a.account_id`).all().map(accountFromRow);
+          COUNT(c.session_key) AS conversation_count
+        FROM accounts a LEFT JOIN conversations c ON c.account_id = a.account_id
+        GROUP BY a.account_id, a.status, a.is_default
+        ORDER BY a.account_id`).all().map(accountFromRow);
     } catch (error) {
       throw storageError("Codex 계정 저장소가 손상되었습니다.", error);
+    }
+  }
+
+  async function registerAccount(accountId) {
+    const normalizedId = normalizeCodexAccountId(accountId);
+    const createdAt = new Date().toISOString();
+    try {
+      const db = await connection();
+      db.prepare(`INSERT INTO accounts (
+          account_id, status, is_default, created_at, updated_at
+        ) VALUES (?, 'reauth_required', 0, ?, ?)
+        ON CONFLICT(account_id) DO NOTHING`).run(normalizedId, createdAt, createdAt);
+      return accountFromRow(db.prepare(`SELECT account_id, status, is_default,
+        created_at, updated_at FROM accounts WHERE account_id = ?`).get(normalizedId));
+    } catch (error) {
+      throw storageError("Codex 계정을 등록할 수 없습니다.", error);
+    }
+  }
+
+  async function setAccountStatus(accountId, status) {
+    const normalizedId = normalizeCodexAccountId(accountId);
+    const normalizedStatus = normalizeAccountStatus(status);
+    try {
+      const db = await connection();
+      return transaction(db, () => {
+        const current = db.prepare(`SELECT account_id, status, is_default,
+          created_at, updated_at FROM accounts WHERE account_id = ?`).get(normalizedId);
+        if (!current) throw new TypeError("Codex account not found");
+        if (current.is_default === 1 && normalizedStatus !== "ready") {
+          throw new TypeError("default account must stay ready");
+        }
+        const updatedAt = new Date().toISOString();
+        db.prepare("UPDATE accounts SET status = ?, updated_at = ? WHERE account_id = ?")
+          .run(normalizedStatus, updatedAt, normalizedId);
+        return accountFromRow({ ...current, status: normalizedStatus, updated_at: updatedAt });
+      });
+    } catch (error) {
+      throw storageError("Codex 계정 상태를 변경할 수 없습니다.", error);
     }
   }
 
@@ -146,6 +187,65 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
     }
   }
 
+  async function listConversations(options = {}) {
+    const { limit, beforeUpdatedAt, beforeKey } = normalizeConversationPage(options);
+    try {
+      const db = await connection();
+      const total = Number(db.prepare("SELECT COUNT(*) AS count FROM conversations").get().count);
+      const rows = db.prepare(`SELECT c.session_key, c.service, c.environment,
+          c.provider_conversation_id, c.account_id, c.created_at, c.updated_at,
+          (SELECT COUNT(*) FROM turns t WHERE t.session_key = c.session_key) AS turn_count,
+          (SELECT status FROM turns t WHERE t.session_key = c.session_key
+            ORDER BY id DESC LIMIT 1) AS latest_status
+        FROM conversations c
+        WHERE (? IS NULL OR c.updated_at < ?
+          OR (c.updated_at = ? AND c.session_key < ?))
+        ORDER BY c.updated_at DESC, c.session_key DESC LIMIT ?`)
+        .all(beforeUpdatedAt, beforeUpdatedAt, beforeUpdatedAt, beforeKey, limit + 1);
+      const hasMore = rows.length > limit;
+      const items = rows.slice(0, limit).map(conversationFromRow);
+      const last = items.at(-1);
+      const nextCursor = hasMore ? { beforeUpdatedAt: last.updatedAt, beforeKey: last.key } : null;
+      return { items, total, limit, nextCursor };
+    } catch (error) {
+      throw storageError("대화 목록을 조회할 수 없습니다.", error);
+    }
+  }
+
+  async function getConversation(key, options = {}) {
+    assertSessionKey(key);
+    const { limit, beforeTurnId } = normalizeTurnPage(options);
+    try {
+      const db = await connection();
+      const row = db.prepare(`SELECT c.session_key, c.service, c.environment,
+          c.provider_conversation_id, c.account_id, c.created_at, c.updated_at,
+          (SELECT COUNT(*) FROM turns t WHERE t.session_key = c.session_key) AS turn_count,
+          (SELECT status FROM turns t WHERE t.session_key = c.session_key
+            ORDER BY id DESC LIMIT 1) AS latest_status
+        FROM conversations c WHERE c.session_key = ?`).get(key);
+      if (!row) return null;
+      const conversation = conversationFromRow(row);
+      const rows = db.prepare(`SELECT id, status, question, answer, thread_id,
+          basis_json, created_at, completed_at FROM turns
+        WHERE session_key = ? AND (? IS NULL OR id < ?)
+        ORDER BY id DESC LIMIT ?`)
+        .all(key, beforeTurnId, beforeTurnId, limit + 1);
+      const hasMore = rows.length > limit;
+      const items = rows.slice(0, limit).map(conversationTurnFromRow);
+      return {
+        ...conversation,
+        turns: {
+          items,
+          total: conversation.turnCount,
+          limit,
+          nextBeforeTurnId: hasMore ? items.at(-1).id : null,
+        },
+      };
+    } catch (error) {
+      throw storageError("대화 기록을 조회할 수 없습니다.", error);
+    }
+  }
+
   async function connection() {
     if (database) return database;
     loading ||= openDatabase(filePath, configuredAccountId);
@@ -157,7 +257,18 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
     }
   }
 
-  return { finishTurn, get, initialize, listAccounts, setDefaultAccount, startTurn };
+  return {
+    finishTurn,
+    get,
+    getConversation,
+    initialize,
+    listAccounts,
+    listConversations,
+    registerAccount,
+    setAccountStatus,
+    setDefaultAccount,
+    startTurn,
+  };
 }
 
 async function openDatabase(filePath, defaultAccountId) {
@@ -288,13 +399,8 @@ function configureDefaultAccount(database, accountId, updatedAt) {
   transaction(database, () => {
     const existing = database.prepare("SELECT status FROM accounts WHERE account_id = ?")
       .get(accountId);
-    if (existing && existing.status !== "ready") throw new TypeError("default account is not ready");
-    if (!existing) {
-      database.prepare(`INSERT INTO accounts (
-          account_id, status, is_default, created_at, updated_at
-        ) VALUES (?, 'ready', 0, ?, ?)`)
-        .run(accountId, updatedAt, updatedAt);
-    }
+    if (!existing) throw new TypeError("default account not found");
+    if (existing.status !== "ready") throw new TypeError("default account is not ready");
     database.prepare("UPDATE accounts SET is_default = 0, updated_at = ? WHERE is_default = 1")
       .run(updatedAt);
     database.prepare("UPDATE accounts SET is_default = 1, updated_at = ? WHERE account_id = ?")
@@ -304,15 +410,41 @@ function configureDefaultAccount(database, accountId, updatedAt) {
 
 function accountFromRow(row) {
   const id = normalizeCodexAccountId(row.account_id);
-  if (!["ready", "draining", "reauth_required", "disabled"].includes(row.status)
+  if (!ACCOUNT_STATUSES.has(row.status)
     || ![0, 1].includes(row.is_default)) {
     throw new TypeError("invalid Codex account");
   }
   if (row.created_at !== undefined) normalizeTimestamp(row.created_at);
   if (row.updated_at !== undefined) normalizeTimestamp(row.updated_at);
   const account = { id, status: row.status, isDefault: row.is_default === 1 };
-  if (row.is_bound !== undefined) account.isBound = row.is_bound === 1;
+  if (row.conversation_count !== undefined) {
+    const conversationCount = Number(row.conversation_count);
+    if (!Number.isSafeInteger(conversationCount) || conversationCount < 0) {
+      throw new TypeError("invalid Codex account conversation count");
+    }
+    Object.assign(account, { conversationCount, isBound: conversationCount > 0 });
+  }
   return account;
+}
+
+function conversationFromRow(row) {
+  assertSessionKey(row.session_key);
+  const turnCount = Number(row.turn_count);
+  if (!Number.isSafeInteger(turnCount) || turnCount < 0
+    || (row.latest_status !== null && !["pending", "succeeded", "failed"].includes(row.latest_status))) {
+    throw new TypeError("invalid conversation summary");
+  }
+  return {
+    key: row.session_key,
+    service: requiredText(row.service, "service", 64),
+    env: requiredText(row.environment, "env", 64),
+    conversationId: requiredText(row.provider_conversation_id, "conversationId"),
+    accountId: normalizeCodexAccountId(row.account_id),
+    latestStatus: row.latest_status,
+    turnCount,
+    createdAt: normalizeTimestamp(row.created_at),
+    updatedAt: normalizeTimestamp(row.updated_at),
+  };
 }
 
 function upsertSession(database, key, session) {
@@ -359,6 +491,43 @@ function turnFromRow(row) {
     throw new TypeError("invalid turn record");
   }
   return { id: row.id, status: row.status, question, answer, threadId, basis, createdAt, completedAt };
+}
+
+function conversationTurnFromRow(row) {
+  const turn = turnFromRow(row);
+  return {
+    id: turn.id,
+    status: turn.status,
+    question: turn.question,
+    answer: turn.answer,
+    createdAt: turn.createdAt,
+    completedAt: turn.completedAt,
+  };
+}
+
+function normalizeAccountStatus(value) {
+  const status = String(value || "");
+  if (!ACCOUNT_STATUSES.has(status)) throw new TypeError("invalid Codex account status");
+  return status;
+}
+
+function normalizeConversationPage({ limit = 50, beforeUpdatedAt = null, beforeKey = null } = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100
+    || (beforeUpdatedAt === null) !== (beforeKey === null)) {
+    throw new TypeError("invalid pagination");
+  }
+  if (beforeUpdatedAt === null) return { limit, beforeUpdatedAt: null, beforeKey: null };
+  const normalizedKey = String(beforeKey || "");
+  assertSessionKey(normalizedKey);
+  return { limit, beforeUpdatedAt: normalizeTimestamp(beforeUpdatedAt), beforeKey: normalizedKey };
+}
+
+function normalizeTurnPage({ limit = 50, beforeTurnId = null } = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+    throw new TypeError("invalid pagination");
+  }
+  if (beforeTurnId !== null) assertTurnId(beforeTurnId);
+  return { limit, beforeTurnId };
 }
 
 function normalizeNewTurn(value) {

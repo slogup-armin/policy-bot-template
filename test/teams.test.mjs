@@ -219,6 +219,7 @@ test("draining health와 종료 순서를 보장한다", async () => {
 
   const calls = [];
   const shutdown = createTeamsShutdown({
+    admin: { async stop() { calls.push("admin"); } },
     app: { async stop() { calls.push("stop"); } },
     handler: {
       stop() { calls.push("abort"); },
@@ -231,7 +232,7 @@ test("draining health와 종료 순서를 보장한다", async () => {
   assert.equal(first, second);
   assert.deepEqual(healthResponse(healthHandler), { status: 503, body: { ok: false } });
   await first;
-  assert.deepEqual(calls, ["abort", "stop", "idle"]);
+  assert.deepEqual(calls, ["abort", "stop", "admin", "idle"]);
 });
 
 function createHarness({

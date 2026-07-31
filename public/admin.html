@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Policy Bot 운영실</title>
+  <link rel="stylesheet" href="/admin/admin.css">
+  <script src="/admin/admin.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">Policy Bot</p>
+      <h1>운영실</h1>
+    </div>
+    <div class="session-actions">
+      <span id="connection-state" class="connection-state">잠김</span>
+      <button id="logout-button" class="quiet-button" type="button" hidden>잠그기</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="login-panel" class="login-panel" aria-labelledby="login-title">
+      <div>
+        <p class="eyebrow">관리자 인증</p>
+        <h2 id="login-title">운영 토큰을 입력하세요</h2>
+        <p>토큰은 이 탭의 메모리에만 머물며 브라우저 저장소에 남기지 않습니다.</p>
+      </div>
+      <form id="login-form">
+        <label for="admin-token">관리자 토큰</label>
+        <div class="input-row">
+          <input id="admin-token" name="token" type="password" minlength="32" autocomplete="off" required>
+          <button type="submit">운영실 열기</button>
+        </div>
+      </form>
+    </section>
+
+    <div id="dashboard" hidden>
+      <section class="hero" aria-labelledby="hero-title">
+        <div>
+          <p class="eyebrow">대화와 계정 상태</p>
+          <h2 id="hero-title">고정은 유지하고, 변경은 명시적으로</h2>
+          <p>기본 계정 변경은 새 대화에만 적용됩니다. 기존 대화는 처음 연결된 계정을 계속 사용합니다.</p>
+        </div>
+        <button id="refresh-button" class="quiet-button" type="button">새로고침</button>
+      </section>
+
+      <p id="notice" class="notice" role="status" aria-live="polite"></p>
+
+      <section class="panel" aria-labelledby="accounts-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Codex</p>
+            <h2 id="accounts-title">계정</h2>
+          </div>
+          <form id="account-form" class="account-form">
+            <label class="sr-only" for="account-id">새 계정 ID</label>
+            <input id="account-id" name="accountId" placeholder="예: policy-team-b" pattern="[a-z0-9][a-z0-9._-]{0,63}" required>
+            <button type="submit">새 계정 연결</button>
+          </form>
+        </div>
+        <div id="accounts" class="account-grid" aria-live="polite"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="conversations-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Teams 기록</p>
+            <h2 id="conversations-title">대화</h2>
+          </div>
+          <span id="conversation-count" class="count"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>대화</th>
+                <th>범위</th>
+                <th>계정</th>
+                <th>최근 상태</th>
+                <th>수정</th>
+                <th><span class="sr-only">작업</span></th>
+              </tr>
+            </thead>
+            <tbody id="conversations"></tbody>
+          </table>
+        </div>
+        <div class="pagination">
+          <button id="previous-page" class="quiet-button" type="button">이전</button>
+          <span id="page-state"></span>
+          <button id="next-page" class="quiet-button" type="button">다음</button>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="login-dialog" aria-labelledby="device-title">
+    <div class="dialog-heading">
+      <div>
+        <p class="eyebrow">Device login</p>
+        <h2 id="device-title">Codex 계정 연결</h2>
+      </div>
+      <button id="close-login" class="icon-button" type="button" aria-label="닫기">×</button>
+    </div>
+    <p id="device-account" class="muted"></p>
+    <div id="device-pending">
+      <p>아래 페이지를 열고 일회용 코드를 입력하세요.</p>
+      <div class="device-code-row">
+        <code id="device-code"></code>
+        <button id="copy-code" class="quiet-button" type="button">복사</button>
+      </div>
+      <a id="device-link" class="primary-link" target="_blank" rel="noopener noreferrer">인증 페이지 열기</a>
+    </div>
+    <p id="device-status" class="notice" role="status" aria-live="polite"></p>
+    <div class="dialog-actions">
+      <button id="cancel-login" class="danger-button" type="button">로그인 취소</button>
+    </div>
+  </dialog>
+
+  <dialog id="conversation-dialog" class="conversation-dialog" aria-labelledby="conversation-title">
+    <div class="dialog-heading">
+      <div>
+        <p class="eyebrow">대화 상세</p>
+        <h2 id="conversation-title"></h2>
+      </div>
+      <button id="close-conversation" class="icon-button" type="button" aria-label="닫기">×</button>
+    </div>
+    <dl id="conversation-meta" class="metadata"></dl>
+    <div id="turns" class="turns"></div>
+    <button id="more-turns" class="quiet-button" type="button" hidden>이전 기록 더 보기</button>
+  </dialog>
+</body>
+</html>

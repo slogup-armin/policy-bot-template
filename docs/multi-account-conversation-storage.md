@@ -2,7 +2,7 @@
 
 작성일: 2026-07-31
 
-상태: 계정별 홈·대화 고정·대화 저장 구현 완료, 관리자 기능 미구현
+상태: 관리자 웹 MVP까지 구현 완료
 
 관련 문서: [아키텍처](architecture.md), [구현 계획](implementation-plan.md), [운영 기준](operations.md)
 
@@ -13,7 +13,7 @@ Teams 대화마다 Codex 계정과 thread를 고정하고 질문·답변·실행
 다음 개발을 나눈다.
 
 1. 계정별 로그인 홈, 대화별 계정 고정, SQLite 영속화 — 완료
-2. device login·계정 상태/기본값 변경과 대화 조회를 제공하는 관리자 웹 — 미구현
+2. device login·계정 상태/기본값 변경과 대화 조회를 제공하는 관리자 웹 — 완료
 3. 필요성이 확인되면 계정 재배정, 삭제, 보존 정책 실행 기능
 
 첫 저장소는 SQLite 하나로 정한다. 단일 Bot 프로세스와 같은 백엔드를 사용하는 관리자 웹에는 충분하다. MongoDB, vector database, Redis는 넣지 않는다.
@@ -30,7 +30,7 @@ Teams 대화마다 Codex 계정과 thread를 고정하고 질문·답변·실행
 | 사용자 | 허용 범위 | 분기 기준 |
 | --- | --- | --- |
 | Teams 사용자 | 허용된 대화에서 질문하고 답변 수신 | 기존 tenant·사용자·팀 allowlist 통과 |
-| 관리자 | 계정 추가·재로그인·기본 계정 변경, 대화 기록 조회 | 관리자 인증과 관리·열람 권한 통과 |
+| 관리자 | 계정 추가·기본 계정 변경, 대화 기록 조회 | loopback과 관리자 bearer token 통과 |
 
 신규 대화는 관리자가 지정한 기본 `ready` 계정에 고정한다. 기존 대화는 저장된 계정을 사용한다. 자동 부하 분산과 다른 계정으로의 자동 failover는 실제 한도 문제가 확인될 때까지 넣지 않는다.
 
@@ -51,7 +51,7 @@ flowchart TD
   S --> M["Teams proactive 응답"]
   W["관리자 웹"] --> B["같은 Bot 백엔드"]
   B --> V["계정과 대화 기록 조회"]
-  B --> L["계정 로그인 또는 재로그인"]
+  B --> L["새 ID로 계정 device login"]
   L --> H["계정별 CODEX_HOME 생성 후 ready 등록"]
 ```
 
@@ -69,7 +69,7 @@ SQLite에 질문을 저장하지 못하면 Codex를 실행하지 않는다. Code
 | `ready` | 신규 대화 배정 중지 | `draining` |
 | `ready` | 인증 만료 | `reauth_required` |
 | `draining` | 연결된 활성 대화 없음 | `disabled` |
-| `reauth_required` | 재로그인 완료 | `ready` |
+| `reauth_required` | 미사용 계정 로그인 재시도 완료 | `ready` |
 
 ### 대화와 실행
 
@@ -81,7 +81,7 @@ SQLite에 질문을 저장하지 못하면 Codex를 실행하지 않는다. Code
 
 `draining` 계정은 새 대화를 받지 않지만 기존 대화는 처리한다. 인증이 끊긴 기존 계정을 다른 계정으로 자동 교체하지 않는다.
 
-현재 SQLite는 계정의 `ready`, `draining`, `reauth_required`, `disabled` 상태를 검증하지만 상태 변경 API는 없다. 실행 전 상태는 `pending` 하나로 저장하고 최종 `succeeded` 또는 `failed`로 바꾼다. 세부 queue·running 상태와 Teams 전달 상태는 아직 저장하지 않는다.
+관리자 API는 `ready`와 `draining`만 직접 전환한다. device login 성공만 `reauth_required`를 `ready`로 바꾼다. 실행 전 상태는 `pending` 하나로 저장하고 최종 `succeeded` 또는 `failed`로 바꾼다. 세부 queue·running 상태와 Teams 전달 상태는 아직 저장하지 않는다.
 
 ## 5. 토큰·임시 저장·대화 저장 초안
 
@@ -117,12 +117,13 @@ SQLite 운영 기본값은 다음과 같다.
 - `codex-error-analyzer`의 `src/integrations/codex-accounts.mjs`는 계정별 홈 생성과 device login 흐름을 참고할 수 있다. 전역 활성 계정 방식은 대화별 고정에 맞지 않으므로 가져오지 않는다.
 - Teams 중복 event 메모리 처리는 재시작 후 사라진다. 영속 메시지 식별자로 같은 event의 대화와 실행이 중복 생성되지 않게 해야 한다.
 - 관리자 웹은 SQLite 파일에 직접 연결하지 않고 Bot 백엔드를 사용한다.
+- 관리자 토큰은 32바이트 이상이며 URL·SQLite·브라우저 저장소에 넣지 않는다. 토큰 하나가 계정 관리와 대화 원문 열람을 모두 허용한다.
+- 기존 ID 재로그인은 계정 정체성을 확인할 영속 식별자가 없어 막는다. 새 ID로 로그인해 기존 대화 고정을 보존한다.
 
 ## 7. 확인 필요한 핵심 엣지케이스
 
 ### Blocker
 
-- 관리자 인증 방식과 대화 원문 열람 권한
 - 질문·답변 보존 기간, 사용자 삭제 요청, 백업 삭제 범위
 - 운영 volume과 백업의 암호화·접근 주체
 
@@ -141,9 +142,9 @@ SQLite 운영 기본값은 다음과 같다.
 
 ## 8. 다음 단계
 
-1. 관리자 인증·열람 범위와 대화 보존 기간을 확정한다.
-2. 계정 로그인·상태 변경과 대화 조회 API를 설계한다.
-3. 실제 저장 데이터로 관리자 웹을 구현한다.
+1. 관리자 SSO·관리/열람 역할 분리를 확정한다.
+2. 대화 보존·삭제와 계정 정체성 식별자를 설계한다.
+3. Teams event ID와 전달 상태를 영속화한다.
 
 구현 검증 기준:
 

@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { configuredCodexAccountId } from "./accounts.mjs";
+import { startAdminServer } from "./admin.mjs";
 import {
   CodexTimeoutError,
   createCodexClientPool,
@@ -135,14 +136,31 @@ class RequestError extends Error {
 }
 
 async function main() {
-  const qa = await createPolicyBotQa();
-  const server = createPolicyBotServer({ qa });
-  const port = portNumber(process.env.PORT || "5050");
-  await listen(server, port);
-  console.log(`Policy Bot listening on http://127.0.0.1:${port}`);
+  const runtime = await createPolicyBotRuntime();
+  let admin;
+  try {
+    admin = await startAdminServer({
+      accountEnvironment: runtime.accountEnvironment,
+      dataDirectory: resolve(process.env.DATA_DIR || "data"),
+      sessions: runtime.sessions,
+      verifyAccount: runtime.verifyAccount,
+    });
+    const server = createPolicyBotServer({ qa: runtime.qa });
+    const port = portNumber(process.env.PORT || "5050");
+    await listen(server, port);
+    console.log(`Policy Bot listening on http://127.0.0.1:${port}`);
+    if (admin) console.log(`Policy Bot admin listening on http://127.0.0.1:${admin.port}/admin`);
+  } catch (error) {
+    await Promise.allSettled([admin?.stop()]);
+    throw error;
+  }
 }
 
-async function createPolicyBotQa({
+async function createPolicyBotQa(options = {}) {
+  return (await createPolicyBotRuntime(options)).qa;
+}
+
+async function createPolicyBotRuntime({
   dataDirectory = resolve(process.env.DATA_DIR || "data"),
   projectsFile = resolve(process.env.PROJECTS_FILE || "config/projects.json"),
   codexEnv,
@@ -159,7 +177,6 @@ async function createPolicyBotQa({
     await loginPreflight({ codexEnv: accountEnv });
     await sandboxPreflight({ dataDirectory, codexEnv: accountEnv });
   };
-  if (preflightCodex) await preflightAccount(defaultAccountId);
   const sessions = createSessionStore({
     filePath: join(dataDirectory, "sessions.sqlite"),
     defaultAccountId,
@@ -167,12 +184,12 @@ async function createPolicyBotQa({
   await sessions.initialize();
   if (preflightCodex) {
     await Promise.all((await sessions.listAccounts())
-      .filter(({ id, isBound, status }) => id !== defaultAccountId && isBound
+      .filter(({ isBound, isDefault, status }) => (isDefault || isBound)
         && (status === "ready" || status === "draining"))
       .map(({ id }) => preflightAccount(id)));
   }
-  await sessions.setDefaultAccount(defaultAccountId);
-  return createCodexQa({ codexForAccount: clients.get, repositories, sessions });
+  const qa = createCodexQa({ codexForAccount: clients.get, repositories, sessions });
+  return { accountEnvironment: clients.environment, qa, sessions, verifyAccount: preflightAccount };
 }
 
 function listen(server, port) {
@@ -211,6 +228,7 @@ export {
   MAX_MESSAGE_BYTES,
   RequestError,
   createPolicyBotQa,
+  createPolicyBotRuntime,
   createPolicyBotRequestHandler,
   createPolicyBotServer,
   listen,
