@@ -8,15 +8,18 @@ import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { after, test } from "node:test";
 import { promisify } from "node:util";
+import { configuredCodexAccountId } from "../src/accounts.mjs";
 import {
   CodexTimeoutError,
   codexClientOptions,
   codexEnvironment,
+  createCodexClientPool,
   createCodexQa,
   sessionKey,
+  verifyCodexLogin,
   verifyCodexSandbox,
 } from "../src/codex.mjs";
-import { createPolicyBotRequestHandler, listen } from "../src/server.mjs";
+import { createPolicyBotQa, createPolicyBotRequestHandler, listen } from "../src/server.mjs";
 import { SessionStoreError, createSessionStore } from "../src/sessions.mjs";
 
 const temporaryDirectories = [];
@@ -173,6 +176,99 @@ test("basis가 바뀌면 기존 thread를 재개하지 않는다", async () => {
   assert.deepEqual(codex.calls.map(({ type }) => type), ["start", "run"]);
 });
 
+test("기본 계정을 바꿔도 기존 대화는 원래 Codex 계정을 재개한다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const codexByAccount = {
+    "account-a": fakeCodex(),
+    "account-b": fakeCodex(),
+  };
+  const codexForAccount = (accountId) => codexByAccount[accountId];
+  await createCodexQa({
+    codexForAccount,
+    repositories: fakeRepositories(root),
+    sessions: createSessionStore({ filePath, defaultAccountId: "account-a" }),
+  }).ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "existing",
+    message: "첫 질문",
+  });
+
+  const secondSessions = createSessionStore({ filePath, defaultAccountId: "account-b" });
+  await secondSessions.initialize();
+  await secondSessions.setDefaultAccount("account-b");
+  const secondQa = createCodexQa({
+    codexForAccount,
+    repositories: fakeRepositories(root),
+    sessions: secondSessions,
+  });
+  await secondQa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "existing",
+    message: "후속 질문",
+  });
+  await secondQa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "new",
+    message: "새 질문",
+  });
+
+  assert.deepEqual(codexByAccount["account-a"].calls.map(({ type }) => type), [
+    "start", "run", "resume", "run",
+  ]);
+  assert.deepEqual(codexByAccount["account-b"].calls.map(({ type }) => type), ["start", "run"]);
+  assert.deepEqual(readConversationAccounts(filePath), [
+    { conversationId: "existing", accountId: "account-a" },
+    { conversationId: "new", accountId: "account-b" },
+  ]);
+  assert.deepEqual(await secondSessions.listAccounts(), [
+    { id: "account-a", status: "ready", isDefault: false, isBound: true },
+    { id: "account-b", status: "ready", isDefault: true, isBound: true },
+  ]);
+});
+
+test("사용 불가 계정에 고정된 대화를 다른 계정으로 넘기지 않는다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const firstSessions = createSessionStore({ filePath, defaultAccountId: "account-a" });
+  await createCodexQa({
+    codex: fakeCodex(),
+    repositories: fakeRepositories(root),
+    sessions: firstSessions,
+  }).ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "pinned",
+    message: "첫 질문",
+  });
+  const database = new DatabaseSync(filePath);
+  database.prepare("UPDATE accounts SET status = 'reauth_required' WHERE account_id = ?")
+    .run("account-a");
+  database.close();
+  const fallback = fakeCodex();
+  const qa = createCodexQa({
+    codexForAccount: () => fallback,
+    repositories: fakeRepositories(root),
+    sessions: firstSessions,
+  });
+
+  await assert.rejects(qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "pinned",
+    message: "후속 질문",
+  }), /account is unavailable/);
+  assert.deepEqual(fallback.calls, []);
+  assert.equal(readTurns(filePath, sessionKey({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "pinned",
+  })).at(-1).status, "failed");
+});
+
 test("사라진 Codex thread는 한 번 새 thread로 교체한다", async () => {
   const root = await temporaryDirectory();
   const filePath = join(root, "sessions.sqlite");
@@ -303,7 +399,7 @@ test("답변 저장 실패 시 세션과 turn 갱신을 함께 되돌린다", as
   const filePath = join(root, "sessions.sqlite");
   const store = createSessionStore({ filePath });
   const key = sessionKey({ service: SERVICE, env: ENV, conversationId: "rollback" });
-  const turnId = await store.startTurn(key, {
+  const { turnId } = await store.startTurn(key, {
     service: SERVICE,
     env: ENV,
     conversationId: "rollback",
@@ -375,11 +471,11 @@ test("잘못된 commit basis가 있는 세션 저장소를 거부한다", async 
   );
 });
 
-test("개발용 SQLite v1 schema를 자동 변경하지 않는다", async () => {
+test("개발용 SQLite v2 schema를 자동 변경하지 않는다", async () => {
   const root = await temporaryDirectory();
   const filePath = join(root, "sessions.sqlite");
   const database = new DatabaseSync(filePath);
-  database.exec("PRAGMA user_version = 1");
+  database.exec("PRAGMA user_version = 2");
   database.close();
 
   await assert.rejects(
@@ -387,7 +483,7 @@ test("개발용 SQLite v1 schema를 자동 변경하지 않는다", async () => 
     SessionStoreError,
   );
   const unchanged = new DatabaseSync(filePath);
-  assert.equal(unchanged.prepare("PRAGMA user_version").get().user_version, 1);
+  assert.equal(unchanged.prepare("PRAGMA user_version").get().user_version, 2);
   unchanged.close();
 });
 
@@ -398,20 +494,53 @@ test("Codex 자식 환경에서 일반 secret을 제외한다", () => {
   );
   assert.deepEqual(
     codexEnvironment({ HOME: "/home/user", CODEX_HOME: "/srv/bot-codex", PATH: "/bin" }),
-    { PATH: "/bin", HOME: "/srv/bot-codex", CODEX_HOME: "/srv/bot-codex" },
+    {
+      PATH: "/bin",
+      HOME: "/srv/bot-codex",
+      CODEX_HOME: "/srv/bot-codex",
+      CODEX_SQLITE_HOME: "/srv/bot-codex",
+    },
   );
   const options = codexClientOptions({ HOME: "/home/bot", PATH: "/bin" });
   assert.match(options.codexPathOverride, /bin\/policy-bot-codex$/);
   assert.match(options.config.developer_instructions, /secret/);
+  assert.equal(options.config.cli_auth_credentials_store, "file");
   assert.equal(options.config.default_permissions, "policy_bot_readonly");
   assert.equal(options.config.permissions.policy_bot_readonly.filesystem[":root"], "deny");
   assert.equal(options.config.permissions.policy_bot_readonly.filesystem[":workspace_roots"], "read");
   assert.equal(options.config.permissions.policy_bot_readonly.network.enabled, false);
   assert.deepEqual(options.config.shell_environment_policy, {
     inherit: "core",
-    exclude: ["CODEX_HOME"],
+    exclude: ["CODEX_HOME", "CODEX_SQLITE_HOME"],
   });
   assert.equal(options.config.features.apps, false);
+});
+
+test("계정별 Codex client가 HOME을 분리하고 재사용된다", () => {
+  const options = [];
+  const pool = createCodexClientPool({
+    codexEnv: {
+      HOME: "/home/user",
+      CODEX_HOME: "/srv/policy-bot/codex",
+      PATH: "/bin",
+      OPENAI_API_KEY: "must-not-leak",
+    },
+    createClient: (value) => (options.push(value), { value }),
+  });
+
+  assert.equal(pool.get("account-a"), pool.get("account-a"));
+  pool.get("account-b");
+  assert.equal(options.length, 2);
+  assert.equal(options[0].env.CODEX_HOME, "/srv/policy-bot/codex/policy-bot-account-homes/account-a");
+  assert.equal(options[0].env.CODEX_SQLITE_HOME, options[0].env.CODEX_HOME);
+  assert.equal(options[1].env.CODEX_HOME, "/srv/policy-bot/codex/policy-bot-account-homes/account-b");
+  assert.equal(options[0].env.OPENAI_API_KEY, undefined);
+  assert.equal(configuredCodexAccountId({}), "default");
+  assert.equal(configuredCodexAccountId({ POLICY_BOT_CODEX_ACCOUNT_ID: "account-b" }), "account-b");
+  assert.throws(
+    () => configuredCodexAccountId({ POLICY_BOT_CODEX_ACCOUNT_ID: "../escape" }),
+    /invalid Codex account ID/,
+  );
 });
 
 test("Codex runtime은 user config를 로드하지 않는다", async () => {
@@ -422,6 +551,88 @@ test("Codex runtime은 user config를 로드하지 않는다", async () => {
     { encoding: "utf8", env: { PATH: process.env.PATH } },
   );
   assert.match(stderr, /exec --ignore-user-config/);
+});
+
+test("계정별 Codex 로그인 상태를 secret 없이 검사한다", async () => {
+  const calls = [];
+  const codexHome = "/srv/policy-bot/codex/policy-bot-account-homes/account-a";
+  await verifyCodexLogin({
+    codexEnv: { CODEX_HOME: codexHome, PATH: "/bin", CLIENT_SECRET: "must-not-leak" },
+    codexScript: "/fake/codex.js",
+    run: async (...args) => { calls.push(args); },
+  });
+  assert.deepEqual(calls[0][1], [
+    "/fake/codex.js",
+    "--config", 'cli_auth_credentials_store="file"',
+    "login", "status",
+  ]);
+  assert.equal(calls[0][2].env.CODEX_HOME, codexHome);
+  assert.equal(calls[0][2].env.CODEX_SQLITE_HOME, codexHome);
+  assert.equal(calls[0][2].env.CLIENT_SECRET, undefined);
+
+  await assert.rejects(verifyCodexLogin({
+    codexEnv: { CODEX_HOME: codexHome },
+    run: async () => { throw new Error("token=secret"); },
+  }), (error) => error.message === "Codex account is not authenticated"
+    && !String(error.cause || "").includes("secret"));
+});
+
+test("기존 고정 계정 preflight 실패 시 SQLite 기본값을 바꾸지 않는다", async () => {
+  const root = await temporaryDirectory();
+  const dataDirectory = join(root, "data");
+  const filePath = join(dataDirectory, "sessions.sqlite");
+  const projectsFile = join(root, "projects.json");
+  await writeFile(projectsFile, JSON.stringify({
+    version: 1,
+    projects: [{
+      service: SERVICE,
+      env: ENV,
+      policy: { url: "https://git.example.com/policy.git", branch: "main" },
+      repositories: [{
+        name: "backend",
+        url: "https://git.example.com/backend.git",
+        branch: "main",
+      }],
+    }],
+  }));
+  const sessions = createSessionStore({ filePath, defaultAccountId: "account-a" });
+  await sessions.startTurn(sessionKey({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "bound",
+  }), {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "bound",
+    question: "질문",
+    createdAt: new Date().toISOString(),
+  });
+  const loginCalls = [];
+  let sandboxCalls = 0;
+
+  await assert.rejects(createPolicyBotQa({
+    codexEnv: { CODEX_HOME: join(root, "codex") },
+    dataDirectory,
+    defaultAccountId: "account-b",
+    loginPreflight: async ({ codexEnv }) => {
+      const accountId = codexEnv.CODEX_HOME.split("/").at(-1);
+      loginCalls.push(accountId);
+      if (accountId === "account-a") throw new Error("not logged in");
+    },
+    preflightCodex: true,
+    projectsFile,
+    sandboxPreflight: async () => { sandboxCalls += 1; },
+  }), /not logged in/);
+
+  assert.deepEqual(loginCalls, ["account-b", "account-a"]);
+  assert.equal(sandboxCalls, 1);
+  const database = new DatabaseSync(filePath);
+  assert.deepEqual(
+    database.prepare("SELECT account_id, is_default FROM accounts").all()
+      .map((row) => ({ ...row })),
+    [{ account_id: "account-a", is_default: 1 }],
+  );
+  database.close();
 });
 
 test("Codex sandbox preflight가 작업공간과 외부 canary를 분리한다", async () => {
@@ -614,6 +825,17 @@ function readTurns(filePath, key) {
     answer: row.answer,
     threadId: row.thread_id,
     basis: row.basis_json === null ? null : JSON.parse(row.basis_json),
+  }));
+}
+
+function readConversationAccounts(filePath) {
+  const database = new DatabaseSync(filePath);
+  const rows = database.prepare(`SELECT provider_conversation_id, account_id
+    FROM conversations ORDER BY provider_conversation_id`).all();
+  database.close();
+  return rows.map((row) => ({
+    conversationId: row.provider_conversation_id,
+    accountId: row.account_id,
   }));
 }
 

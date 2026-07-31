@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Codex } from "@openai/codex-sdk";
+import { codexAccountEnvironment, normalizeCodexAccountId } from "./accounts.mjs";
 
 const execFileAsync = promisify(execFile);
 const CODEX_EXECUTABLE = fileURLToPath(new URL("../bin/policy-bot-codex", import.meta.url));
@@ -28,7 +29,8 @@ class CodexTimeoutError extends Error {
 
 function createCodexQa({
   codexEnv = process.env,
-  codex = new Codex(codexClientOptions(codexEnv)),
+  codex = null,
+  codexForAccount = null,
   repositories,
   sessions,
   timeoutMs = 120_000,
@@ -37,6 +39,8 @@ function createCodexQa({
   if (!sessions) throw new TypeError("sessions is required");
   if (!repositories?.sync) throw new TypeError("repositories.sync is required");
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1) throw new TypeError("invalid timeoutMs");
+  const fallbackCodex = codex || (!codexForAccount ? new Codex(codexClientOptions(codexEnv)) : null);
+  const resolveCodex = codexForAccount || (() => fallbackCodex);
 
   const queues = new Map();
 
@@ -51,16 +55,26 @@ function createCodexQa({
     const previous = queues.get(queueKey) || Promise.resolve();
     // ponytail: scope 전체를 잠근다. 처리량이 필요해지면 immutable checkout별 lock으로 교체한다.
     const result = previous.then(async () => {
-      const turnId = await sessions.startTurn(key, {
+      const started = await sessions.startTurn(key, {
         ...scope,
         conversationId: normalizedConversationId,
         question: message,
         createdAt: now().toISOString(),
       });
+      const { turnId, accountId, accountStatus } = started;
       let completed;
       try {
         signal?.throwIfAborted();
-        completed = await askOnce({ key, message, scope, signal });
+        if (!["ready", "draining"].includes(accountStatus)) {
+          throw new Error("Codex account is unavailable");
+        }
+        completed = await askOnce({
+          codexClient: resolveCodex(accountId),
+          key,
+          message,
+          scope,
+          signal,
+        });
       } catch (error) {
         await sessions.finishTurn(turnId, { completedAt: now().toISOString() });
         throw error;
@@ -79,7 +93,7 @@ function createCodexQa({
     return result;
   }
 
-  async function askOnce({ key, message, scope, signal }) {
+  async function askOnce({ codexClient, key, message, scope, signal }) {
     const { basis, workingDirectory } = await repositories.sync(scope, { signal });
     const existing = await sessions.get(key);
     const canResume = Boolean(existing) && sameBasis(existing.basis, basis);
@@ -90,15 +104,15 @@ function createCodexQa({
       approvalPolicy: "never",
     };
     let thread = canResume
-      ? codex.resumeThread(existing.threadId, options)
-      : codex.startThread(options);
+      ? codexClient.resumeThread(existing.threadId, options)
+      : codexClient.startThread(options);
     let rotated = Boolean(existing) && !canResume;
     let turn;
     try {
       turn = await runTurn(thread, prompt(message, basis), timeoutMs, signal);
     } catch (error) {
       if (!canResume || !missingThreadError(error)) throw error;
-      thread = codex.startThread(options);
+      thread = codexClient.startThread(options);
       rotated = true;
       turn = await runTurn(thread, prompt(message, basis), timeoutMs, signal);
     }
@@ -192,6 +206,7 @@ function codexEnvironment(env = process.env) {
     "PATH",
     "HOME",
     "CODEX_HOME",
+    "CODEX_SQLITE_HOME",
     "TMPDIR",
     "TMP",
     "TEMP",
@@ -204,7 +219,10 @@ function codexEnvironment(env = process.env) {
   const result = Object.fromEntries(
     allowed.flatMap((name) => env[name] ? [[name, env[name]]] : []),
   );
-  if (result.CODEX_HOME) result.HOME = result.CODEX_HOME;
+  if (result.CODEX_HOME) {
+    result.HOME = result.CODEX_HOME;
+    result.CODEX_SQLITE_HOME = result.CODEX_HOME;
+  }
   return result;
 }
 
@@ -214,6 +232,7 @@ function codexClientOptions(env = process.env) {
     codexPathOverride: CODEX_EXECUTABLE,
     env: codexEnvironment(env),
     config: {
+      cli_auth_credentials_store: "file",
       developer_instructions: DEVELOPER_INSTRUCTIONS,
       default_permissions: PERMISSION_PROFILE,
       permissions: {
@@ -230,7 +249,7 @@ function codexClientOptions(env = process.env) {
       },
       shell_environment_policy: {
         inherit: "core",
-        exclude: ["CODEX_HOME"],
+        exclude: ["CODEX_HOME", "CODEX_SQLITE_HOME"],
       },
       features: {
         apps: false,
@@ -243,6 +262,25 @@ function codexClientOptions(env = process.env) {
   };
 }
 
+function createCodexClientPool({
+  codexEnv = process.env,
+  createClient = (options) => new Codex(options),
+} = {}) {
+  const clients = new Map();
+  const environmentSource = { ...codexEnv };
+  function environment(accountId) {
+    return codexAccountEnvironment(environmentSource, accountId);
+  }
+  function get(accountId) {
+    const normalizedId = normalizeCodexAccountId(accountId);
+    if (!clients.has(normalizedId)) {
+      clients.set(normalizedId, createClient(codexClientOptions(environment(normalizedId))));
+    }
+    return clients.get(normalizedId);
+  }
+  return { environment, get };
+}
+
 function permissionConfigArguments() {
   return [
     "--config", `default_permissions=${JSON.stringify(PERMISSION_PROFILE)}`,
@@ -253,8 +291,30 @@ function permissionConfigArguments() {
     "--config", `permissions.${PERMISSION_PROFILE}.filesystem.:slash_tmp=\"deny\"`,
     "--config", `permissions.${PERMISSION_PROFILE}.network.enabled=false`,
     "--config", `shell_environment_policy.inherit=\"core\"`,
-    "--config", `shell_environment_policy.exclude=[\"CODEX_HOME\"]`,
+    "--config", `shell_environment_policy.exclude=[\"CODEX_HOME\",\"CODEX_SQLITE_HOME\"]`,
   ];
+}
+
+async function verifyCodexLogin({
+  codexEnv,
+  codexScript = resolve("node_modules/@openai/codex/bin/codex.js"),
+  run = execFileAsync,
+}) {
+  if (!codexEnv?.CODEX_HOME) throw new TypeError("Codex account HOME is required");
+  try {
+    await run(process.execPath, [
+      codexScript,
+      "--config", `cli_auth_credentials_store="file"`,
+      "login", "status",
+    ], {
+      encoding: "utf8",
+      env: codexEnvironment(codexEnv),
+      maxBuffer: 1024 * 1024,
+      timeout: 15_000,
+    });
+  } catch {
+    throw new Error("Codex account is not authenticated");
+  }
 }
 
 async function verifyCodexSandbox({
@@ -317,8 +377,10 @@ export {
   CodexTimeoutError,
   codexClientOptions,
   codexEnvironment,
+  createCodexClientPool,
   createCodexQa,
   permissionConfigArguments,
   sessionKey,
+  verifyCodexLogin,
   verifyCodexSandbox,
 };

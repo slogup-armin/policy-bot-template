@@ -2,7 +2,7 @@
 
 작성일: 2026-07-31
 
-상태: 다음 개발 설계 초안
+상태: 계정별 홈·대화 고정·대화 저장 구현 완료, 관리자 기능 미구현
 
 관련 문서: [아키텍처](architecture.md), [구현 계획](implementation-plan.md), [운영 기준](operations.md)
 
@@ -12,17 +12,17 @@ Teams 대화마다 Codex 계정과 thread를 고정하고 질문·답변·실행
 
 다음 개발을 나눈다.
 
-1. 다계정 로그인, 대화별 계정 고정, SQLite 영속화
-2. 계정 로그인·기본 계정 변경과 대화 조회를 제공하는 관리자 웹
+1. 계정별 로그인 홈, 대화별 계정 고정, SQLite 영속화 — 완료
+2. device login·계정 상태/기본값 변경과 대화 조회를 제공하는 관리자 웹 — 미구현
 3. 필요성이 확인되면 계정 재배정, 삭제, 보존 정책 실행 기능
 
 첫 저장소는 SQLite 하나로 정한다. 단일 Bot 프로세스와 같은 백엔드를 사용하는 관리자 웹에는 충분하다. MongoDB, vector database, Redis는 넣지 않는다.
 
 완료 조건은 다음과 같다.
 
-- 신규 Teams 대화가 사용 가능한 Codex 계정 하나에 고정된다.
-- 기본 계정이 바뀌어도 기존 대화는 기존 계정과 thread를 재개한다.
-- 질문, 답변, 실패 상태가 프로세스 재시작 후에도 남는다.
+- 신규 Teams 대화가 사용 가능한 Codex 계정 하나에 고정된다. — 완료
+- 기본 계정이 바뀌어도 기존 대화는 기존 계정과 thread를 재개한다. — 완료
+- 질문, 답변, 실패 상태가 프로세스 재시작 후에도 남는다. — 완료
 - 관리자는 Bot API를 통해 대화창별 기록과 계정 상태를 조회한다.
 
 ## 2. 사용자 유형 및 분기 기준
@@ -55,7 +55,7 @@ flowchart TD
   L --> H["계정별 CODEX_HOME 생성 후 ready 등록"]
 ```
 
-SQLite에 질문을 저장하지 못하면 Codex를 실행하지 않는다. Codex 실행 후 Teams 전송이 실패하면 생성된 답변과 전송 실패 상태는 보존한다.
+SQLite에 질문을 저장하지 못하면 Codex를 실행하지 않는다. Codex 실행 후 Teams 전송이 실패해도 생성된 답변은 남지만 전달 실패 상태는 아직 저장하지 않는다.
 
 계정 변경은 신규 대화에만 적용한다. 기존 대화를 다른 계정으로 옮겨야 한다면 기존 Codex thread를 재개하지 않고 새 thread를 시작하며 회전 사실을 남긴다.
 
@@ -81,11 +81,11 @@ SQLite에 질문을 저장하지 못하면 Codex를 실행하지 않는다. Code
 
 `draining` 계정은 새 대화를 받지 않지만 기존 대화는 처리한다. 인증이 끊긴 기존 계정을 다른 계정으로 자동 교체하지 않는다.
 
-현재 구현은 실행 전 상태를 `pending` 하나로 저장하고 최종 `succeeded` 또는 `failed`로 바꾼다. 세부 queue·running 상태와 Teams 전달 상태는 아직 저장하지 않는다.
+현재 SQLite는 계정의 `ready`, `draining`, `reauth_required`, `disabled` 상태를 검증하지만 상태 변경 API는 없다. 실행 전 상태는 `pending` 하나로 저장하고 최종 `succeeded` 또는 `failed`로 바꾼다. 세부 queue·running 상태와 Teams 전달 상태는 아직 저장하지 않는다.
 
 ## 5. 토큰·임시 저장·대화 저장 초안
 
-SQLite에는 Teams 대화 식별자, 메시지 식별자, 질문·답변, 실행 상태, Codex thread ID, 고정 계정 ID, commit basis와 시각을 저장한다. Teams 원본 payload 전체 대신 재처리와 감사에 필요한 필드만 저장한다.
+현재 SQLite에는 Teams 대화 식별자, 질문·답변, 실행 상태, Codex thread ID, 고정 계정 ID, commit basis와 시각을 저장한다. Teams 메시지 식별자와 전달 상태는 다음 작업이다.
 
 다음 값은 SQLite에 저장하지 않는다.
 
@@ -111,8 +111,9 @@ SQLite 운영 기본값은 다음과 같다.
 
 ## 6. 기존 코드·외부 응답 정합성 체크
 
-- `src/sessions.mjs`는 대화 식별자, 질문·답변, 실행 상태, 당시 thread ID·basis와 현재 세션 매핑을 `sessions.sqlite`에 저장한다. 운영 데이터가 없어 `sessions.json`과 개발용 SQLite v1 가져오기는 지원하지 않는다. Teams 메시지 ID·전달 상태와 계정 고정은 아직 저장하지 않는다.
-- 현재 `src/codex.mjs`와 운영 환경은 단일 전용 `POLICY_BOT_CODEX_HOME`을 사용한다. 다계정에서는 실행마다 저장된 계정의 홈을 명시해야 한다.
+- `src/sessions.mjs`는 계정 ID·상태·기본값, 대화별 고정 계정, 질문·답변·실행 상태, 당시 thread ID·basis와 현재 세션 매핑을 저장한다. 운영 데이터가 없어 `sessions.json`과 개발용 SQLite v2 가져오기는 지원하지 않는다. Teams 메시지 ID·전달 상태는 아직 저장하지 않는다.
+- `src/codex.mjs`는 계정마다 SDK client를 캐시하고 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`을 분리한다. 전역 환경을 전환하지 않는다.
+- Teams listener는 기본 계정과 기존 대화에 연결된 실행 가능한 계정의 `codex login status`와 sandbox를 시작 전에 확인한다.
 - `codex-error-analyzer`의 `src/integrations/codex-accounts.mjs`는 계정별 홈 생성과 device login 흐름을 참고할 수 있다. 전역 활성 계정 방식은 대화별 고정에 맞지 않으므로 가져오지 않는다.
 - Teams 중복 event 메모리 처리는 재시작 후 사라진다. 영속 메시지 식별자로 같은 event의 대화와 실행이 중복 생성되지 않게 해야 한다.
 - 관리자 웹은 SQLite 파일에 직접 연결하지 않고 Bot 백엔드를 사용한다.
@@ -141,16 +142,13 @@ SQLite 운영 기본값은 다음과 같다.
 ## 8. 다음 단계
 
 1. 관리자 인증·열람 범위와 대화 보존 기간을 확정한다.
-2. 이 플로우를 기준으로 별도 API 상세 리뷰를 진행한다.
-3. SQLite 영속화와 대화별 계정 고정을 먼저 구현한다.
-4. 실제 저장 데이터로 계정 관리와 대화 조회 관리자 웹을 구현한다.
+2. 계정 로그인·상태 변경과 대화 조회 API를 설계한다.
+3. 실제 저장 데이터로 관리자 웹을 구현한다.
 
 구현 검증 기준:
 
-- 기본 계정을 바꿔도 기존 대화의 계정과 thread가 유지된다.
+- 기본 계정을 바꿔도 기존 대화의 계정과 thread가 유지된다. — 완료
 - 같은 Teams event는 재시작 후에도 실행과 대화 기록을 한 번만 만든다.
-- DB 쓰기 실패 시 Codex를 호출하지 않는다.
-- 재시작 후 대화 기록과 계정 고정이 복구된다.
-- SQLite와 로그에 인증정보가 남지 않는다.
-
-플로우를 먼저 확정한 뒤 API 상세로 넘어가겠습니다.
+- DB 쓰기 실패 시 Codex를 호출하지 않는다. — 완료
+- 재시작 후 대화 기록과 계정 고정이 복구된다. — 완료
+- SQLite와 로그에 인증정보가 남지 않는다. — 완료

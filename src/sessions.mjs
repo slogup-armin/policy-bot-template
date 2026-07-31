@@ -1,8 +1,9 @@
 import { chmod, mkdir, open } from "node:fs/promises";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { normalizeCodexAccountId } from "./accounts.mjs";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 class SessionStoreError extends Error {
   constructor(message, cause) {
@@ -11,8 +12,9 @@ class SessionStoreError extends Error {
   }
 }
 
-function createSessionStore({ filePath }) {
+function createSessionStore({ filePath, defaultAccountId = "default" }) {
   if (!filePath) throw new TypeError("session filePath is required");
+  const configuredAccountId = normalizeCodexAccountId(defaultAccountId);
 
   let database = null;
   let loading = null;
@@ -40,25 +42,35 @@ function createSessionStore({ filePath }) {
     try {
       const db = await connection();
       return transaction(db, () => {
-        const existing = db.prepare(`SELECT service, environment, provider_conversation_id
-          FROM conversations WHERE session_key = ?`).get(key);
+        const existing = db.prepare(`SELECT c.service, c.environment,
+            c.provider_conversation_id, c.account_id, a.status AS account_status
+          FROM conversations c JOIN accounts a ON a.account_id = c.account_id
+          WHERE c.session_key = ?`).get(key);
+        let account;
         if (existing) {
           if (existing.service !== turn.service
             || existing.environment !== turn.env
             || existing.provider_conversation_id !== turn.conversationId) {
             throw new TypeError("invalid conversation identity");
           }
+          account = { id: existing.account_id, status: existing.account_status };
           db.prepare("UPDATE conversations SET updated_at = ? WHERE session_key = ?")
             .run(turn.createdAt, key);
         } else {
+          const selected = db.prepare(`SELECT account_id, status FROM accounts
+            WHERE is_default = 1 AND status = 'ready'`).get();
+          if (!selected) throw new TypeError("no ready default account");
+          account = { id: selected.account_id, status: selected.status };
           db.prepare(`INSERT INTO conversations (
-              session_key, service, environment, provider_conversation_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?)`)
+              session_key, service, environment, provider_conversation_id,
+              account_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)`)
             .run(
               key,
               turn.service,
               turn.env,
               turn.conversationId,
+              account.id,
               turn.createdAt,
               turn.createdAt,
             );
@@ -67,7 +79,11 @@ function createSessionStore({ filePath }) {
             session_key, status, question, created_at
           ) VALUES (?, 'pending', ?, ?)`)
           .run(key, turn.question, turn.createdAt);
-        return Number(result.lastInsertRowid);
+        return {
+          turnId: Number(result.lastInsertRowid),
+          accountId: account.id,
+          accountStatus: account.status,
+        };
       });
     } catch (error) {
       throw storageError("대화 기록을 시작할 수 없습니다.", error);
@@ -109,9 +125,30 @@ function createSessionStore({ filePath }) {
     }
   }
 
+  async function listAccounts() {
+    try {
+      return (await connection()).prepare(`SELECT a.account_id, a.status, a.is_default,
+          EXISTS(SELECT 1 FROM conversations c WHERE c.account_id = a.account_id) AS is_bound
+        FROM accounts a ORDER BY a.account_id`).all().map(accountFromRow);
+    } catch (error) {
+      throw storageError("Codex 계정 저장소가 손상되었습니다.", error);
+    }
+  }
+
+  async function setDefaultAccount(accountId) {
+    const normalizedId = normalizeCodexAccountId(accountId);
+    try {
+      const db = await connection();
+      configureDefaultAccount(db, normalizedId, new Date().toISOString());
+      validateRows(db);
+    } catch (error) {
+      throw storageError("Codex 기본 계정을 변경할 수 없습니다.", error);
+    }
+  }
+
   async function connection() {
     if (database) return database;
-    loading ||= openDatabase(filePath);
+    loading ||= openDatabase(filePath, configuredAccountId);
     try {
       database ||= await loading;
       return database;
@@ -120,10 +157,10 @@ function createSessionStore({ filePath }) {
     }
   }
 
-  return { finishTurn, get, initialize, startTurn };
+  return { finishTurn, get, initialize, listAccounts, setDefaultAccount, startTurn };
 }
 
-async function openDatabase(filePath) {
+async function openDatabase(filePath, defaultAccountId) {
   const directory = dirname(filePath);
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -139,7 +176,7 @@ async function openDatabase(filePath) {
     database = new DatabaseSync(filePath);
     database.exec("PRAGMA busy_timeout = 5000");
     database.exec("PRAGMA foreign_keys = ON");
-    initializeSchema(database);
+    initializeSchema(database, defaultAccountId);
     if (database.prepare("PRAGMA quick_check").get().quick_check !== "ok"
       || database.prepare("PRAGMA foreign_key_check").get()) {
       throw new TypeError("invalid session database");
@@ -157,22 +194,35 @@ async function openDatabase(filePath) {
   }
 }
 
-function initializeSchema(database) {
+function initializeSchema(database, defaultAccountId) {
   const version = database.prepare("PRAGMA user_version").get().user_version;
   if (version === SCHEMA_VERSION) return;
-  // ponytail: 운영 데이터가 없는 v1은 변환하지 않는다. 운영 후 schema 변경부터 migration을 추가한다.
+  // ponytail: 운영 데이터가 없는 이전 schema는 변환하지 않는다. 운영 후 변경부터 migration을 추가한다.
   if (version !== 0) throw new TypeError("unsupported session schema");
   const existingTable = database.prepare(`SELECT name FROM sqlite_schema
     WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1`).get();
   if (existingTable) throw new TypeError("unexpected session schema");
 
-  database.exec(`BEGIN IMMEDIATE;
+  const createdAt = new Date().toISOString();
+  transaction(database, () => {
+    database.exec(`CREATE TABLE accounts (
+      account_id TEXT PRIMARY KEY
+        CHECK(length(account_id) BETWEEN 1 AND 64
+          AND account_id NOT GLOB '*[^a-z0-9._-]*'
+          AND substr(account_id, 1, 1) GLOB '[a-z0-9]'),
+      status TEXT NOT NULL CHECK(status IN ('ready', 'draining', 'reauth_required', 'disabled')),
+      is_default INTEGER NOT NULL CHECK(is_default IN (0, 1)),
+      created_at TEXT NOT NULL CHECK(length(created_at) > 0),
+      updated_at TEXT NOT NULL CHECK(length(updated_at) > 0)
+    ) STRICT;
+    CREATE UNIQUE INDEX accounts_one_default ON accounts(is_default) WHERE is_default = 1;
     CREATE TABLE conversations (
       session_key TEXT PRIMARY KEY
         CHECK(length(session_key) = 64 AND session_key NOT GLOB '*[^0-9a-f]*'),
       service TEXT NOT NULL CHECK(length(service) BETWEEN 1 AND 64),
       environment TEXT NOT NULL CHECK(length(environment) BETWEEN 1 AND 64),
       provider_conversation_id TEXT NOT NULL CHECK(length(provider_conversation_id) > 0),
+      account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE RESTRICT,
       created_at TEXT NOT NULL CHECK(length(created_at) > 0),
       updated_at TEXT NOT NULL CHECK(length(updated_at) > 0),
       UNIQUE(service, environment, provider_conversation_id)
@@ -199,18 +249,28 @@ function initializeSchema(database) {
         OR (status = 'failed' AND answer IS NULL AND thread_id IS NULL AND basis_json IS NULL AND completed_at IS NOT NULL)
       )
     ) STRICT;
-    CREATE INDEX turns_session_id ON turns(session_key, id);
-    PRAGMA user_version = ${SCHEMA_VERSION};
-    COMMIT;`);
+    CREATE INDEX turns_session_id ON turns(session_key, id);`);
+    database.prepare(`INSERT INTO accounts (
+        account_id, status, is_default, created_at, updated_at
+      ) VALUES (?, 'ready', 1, ?, ?)`)
+      .run(defaultAccountId, createdAt, createdAt);
+    database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  });
 }
 
 function validateRows(database) {
+  const accounts = database.prepare(`SELECT account_id, status, is_default, created_at, updated_at
+    FROM accounts ORDER BY account_id`).all().map(accountFromRow);
+  if (accounts.filter(({ isDefault }) => isDefault).length !== 1) {
+    throw new TypeError("invalid default account");
+  }
   for (const row of database.prepare(`SELECT session_key, service, environment,
-      provider_conversation_id, created_at, updated_at FROM conversations`).all()) {
+      provider_conversation_id, account_id, created_at, updated_at FROM conversations`).all()) {
     assertSessionKey(row.session_key);
     requiredText(row.service, "service", 64);
     requiredText(row.environment, "env", 64);
     requiredText(row.provider_conversation_id, "conversationId");
+    normalizeCodexAccountId(row.account_id);
     normalizeTimestamp(row.created_at);
     normalizeTimestamp(row.updated_at);
   }
@@ -222,6 +282,37 @@ function validateRows(database) {
       basis_json, created_at, completed_at FROM turns`).all()) {
     turnFromRow(row);
   }
+}
+
+function configureDefaultAccount(database, accountId, updatedAt) {
+  transaction(database, () => {
+    const existing = database.prepare("SELECT status FROM accounts WHERE account_id = ?")
+      .get(accountId);
+    if (existing && existing.status !== "ready") throw new TypeError("default account is not ready");
+    if (!existing) {
+      database.prepare(`INSERT INTO accounts (
+          account_id, status, is_default, created_at, updated_at
+        ) VALUES (?, 'ready', 0, ?, ?)`)
+        .run(accountId, updatedAt, updatedAt);
+    }
+    database.prepare("UPDATE accounts SET is_default = 0, updated_at = ? WHERE is_default = 1")
+      .run(updatedAt);
+    database.prepare("UPDATE accounts SET is_default = 1, updated_at = ? WHERE account_id = ?")
+      .run(updatedAt, accountId);
+  });
+}
+
+function accountFromRow(row) {
+  const id = normalizeCodexAccountId(row.account_id);
+  if (!["ready", "draining", "reauth_required", "disabled"].includes(row.status)
+    || ![0, 1].includes(row.is_default)) {
+    throw new TypeError("invalid Codex account");
+  }
+  if (row.created_at !== undefined) normalizeTimestamp(row.created_at);
+  if (row.updated_at !== undefined) normalizeTimestamp(row.updated_at);
+  const account = { id, status: row.status, isDefault: row.is_default === 1 };
+  if (row.is_bound !== undefined) account.isBound = row.is_bound === 1;
+  return account;
 }
 
 function upsertSession(database, key, session) {

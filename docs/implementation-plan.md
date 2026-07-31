@@ -13,6 +13,7 @@
 - Teams 운영 전 Bot 전용 `CODEX_HOME`으로 개인 MCP·session을 격리한다.
 - Git 갱신 실패 시 오래된 checkout으로 답하지 않는다.
 - 같은 대화의 동시 질문은 순서대로 한 번씩 처리한다.
+- 기본 계정이 바뀌어도 기존 대화는 고정 계정과 thread를 유지한다.
 
 ## 1단계: 로컬 REST Q&A
 
@@ -132,6 +133,7 @@
 - health check와 graceful shutdown
 - dependency lockfile과 고정 image tag
 - 시작 전 Codex sandbox fail-closed preflight
+- 시작 전 계정별 Codex 로그인 상태 확인
 - `--ignore-user-config` runtime wrapper와 전용 `CODEX_HOME` 인증·thread 재사용
 - SIGTERM·SIGINT에서 새 요청 거부와 Git·Codex abort
 
@@ -152,22 +154,25 @@
 
 ## 5단계: 다계정과 대화 저장
 
-상태: 구현 중. 2026-07-31 세션 매핑과 질문·답변·실행 상태 저장 완료
+상태: 구현 중. 2026-07-31 계정별 홈·대화 고정과 질문·답변·실행 상태 저장 완료
 
 상세 흐름: [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)
 
 구현 순서:
 
 1. 세션 매핑을 신규 SQLite 저장소로 교체 — 완료, `sessions.json` 가져오기 없음
-2. 계정별 `CODEX_HOME`과 신규 대화의 계정 고정
+2. 계정별 `CODEX_HOME`과 신규 대화의 계정 고정 — 완료, env로 기본 계정 변경
 3. 질문·답변·실행 상태 저장 — 완료, Teams 전달 상태는 미구현
-4. 계정 로그인·기본 계정 변경과 대화 조회 관리자 웹
+4. device login·계정 상태/기본값 변경과 대화 조회 관리자 웹
 
 SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replica가 동시에 쓰거나 고가용성이 필요해질 때 PostgreSQL로 이전한다. MongoDB와 별도 검색 저장소는 추가하지 않는다.
 
-2026-07-31 2차 검증 결과:
+2026-07-31 3차 검증 결과:
 
-- `npm test`: 전체 35개 통과
+- `npm test`: 전체 40개 통과
+- 기본 계정 A→B 변경 후 기존 대화는 A thread 재개, 신규 대화는 B 사용 확인
+- 계정별 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`, client cache, 로그인 preflight 확인
+- 사용 불가 고정 계정의 자동 failover 금지와 실패 기록 확인
 - SQLite 재시작 재개, 성공·timeout·종료 실패 기록, 저장 실패 시 Codex 미호출 확인
 - 파일 권한 `0600`, 물리·논리 손상과 미지원 schema의 fail-closed 확인
 - Docker와 같은 Node 22.23 계열에서 내장 `node:sqlite` CRUD 확인
@@ -175,7 +180,7 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 ## 이번 범위에서 제외
 
 - 정책 변경·commit·push
-- 웹 관리 UI와 다계정은 1~4단계 범위에서 제외하고 5단계로 이관
+- device login·계정 상태/기본값 변경과 대화 조회 관리자 웹은 다음 작업
 - RAG·vector database
 - Agents SDK·multi-agent handoff
 - 여러 replica와 Redis
@@ -190,8 +195,9 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 - [ ] `service/env`별 사용자가 열람 가능한 저장소 범위
 - [ ] Teams tenant, DM·채널 사용 범위
 - [x] 로컬 인증은 기존 Codex CLI ChatGPT 로그인 사용
-- [ ] 배포용 `CODEX_HOME`, 로그인 프로필, MCP 비활성화, 보관 기간과 사용량 한도
+- [x] 계정별 `CODEX_HOME`, file credential, MCP 비활성화, 시작 시 로그인 상태 확인
+- [ ] 대화 보관 기간과 계정별 사용량 한도
 - [ ] 배포 호스트의 Docker, Git credential helper, outbound 정책
-- [ ] private Git 인증과 전용 Codex 로그인 자동 bootstrap·시작 시 인증 검증
+- [ ] private Git 인증과 전용 Codex 로그인 자동 bootstrap
 - [ ] 실제 private 저장소·Codex·Teams 요청 서명·응답 E2E
 - [ ] Docker image build와 Linux bubblewrap·user namespace sandbox preflight

@@ -15,6 +15,7 @@ services:
       DATA_DIR: /var/lib/policy-bot/data
       NODE_ENV: production
       POLICY_BOT_CODEX_HOME: /var/lib/policy-bot/codex
+      POLICY_BOT_CODEX_ACCOUNT_ID: ${POLICY_BOT_CODEX_ACCOUNT_ID:-default}
       PROJECTS_FILE: /app/config/projects.json
       TEAMS_PORT: 3978
     ports:

@@ -22,30 +22,36 @@
 - Teams app ID, tenant ID, client secret
 - Teams 고정 `service/env`, 허용 사용자·팀 ID
 - 개인 홈과 다른 절대 경로의 `POLICY_BOT_CODEX_HOME`
+- 신규 대화의 기본 계정 `POLICY_BOT_CODEX_ACCOUNT_ID`
 
 Git URL에 credential을 포함하지 않는다. 운영 원격은 HTTPS 또는 SSH를 사용한다. 임의 Git remote helper protocol은 거부하며, `file:`과 절대 경로는 로컬 테스트에만 사용한다. `.env`와 실제 프로젝트 설정은 commit하지 않는다.
 
-현재 REST 로컬 실행은 기존 Codex CLI ChatGPT 로그인을 사용한다. Bot의 `.env`에 OpenAI API key를 만들지 않는다. Teams 실행은 보호된 전용 `CODEX_HOME`을 요구하고 개인 Codex 홈을 거부한다. runtime wrapper는 `codex exec --ignore-user-config`를 강제해 사용자 config를 제외하고 전용 홈의 인증·thread만 재사용한다.
+현재 REST 로컬 실행은 기존 Codex CLI ChatGPT 로그인을 사용한다. Bot의 `.env`에 OpenAI API key를 만들지 않는다. Teams 실행은 보호된 전용 `CODEX_HOME` root를 요구하고 개인 Codex 홈을 거부한다. runtime wrapper는 `codex exec --ignore-user-config`와 file credential store를 강제하고, 대화에 고정된 계정의 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`만 사용한다.
 
 전용 로그인은 현재 수동 절차다.
 
 ```bash
-mkdir -p /absolute/path/to/policy-bot-codex-home
-chmod 700 /absolute/path/to/policy-bot-codex-home
-env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/policy-bot-codex-home codex login
-env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/policy-bot-codex-home codex login status
+codex_root=/absolute/path/to/policy-bot-codex-home
+mkdir -p "$codex_root"
+chmod 700 "$codex_root"
+env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" codex --config 'cli_auth_credentials_store="file"' login
+env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" codex --config 'cli_auth_credentials_store="file"' login status
 ```
 
-자동 bootstrap과 시작 시 인증 검증은 아직 없다. REST endpoint는 `127.0.0.1`에만 바인딩하며 외부 공개를 지원하지 않는다.
+추가 계정 홈은 `<POLICY_BOT_CODEX_HOME>/policy-bot-account-homes/<account-id>`다. 해당 홈에서 같은 방식으로 로그인한 뒤 `.env`의 `POLICY_BOT_CODEX_ACCOUNT_ID`를 바꾸고 재시작한다. 시작 검증이 성공해야 SQLite 기본 계정이 바뀐다. 기존 대화는 원래 계정을 유지한다.
+
+자동 로그인 bootstrap은 아직 없다. REST endpoint는 `127.0.0.1`에만 바인딩하며 외부 공개를 지원하지 않는다.
 
 ## 시작 절차
 
 1. 설정 schema와 중복 `service/env`를 검증한다.
-2. 데이터 디렉터리 권한과 세션 파일을 검증한다.
-3. Codex sandbox preflight로 workspace 읽기만 허용되고 workspace 쓰기와 전용 Codex 홈 읽기가 차단되는지 확인한다. Linux에서는 `/proc/1/environ` 읽기 차단도 확인한다.
-4. Teams HTTP listener를 시작한다.
+2. 신규 기본 계정의 로그인과 sandbox를 먼저 검증한다.
+3. 데이터 디렉터리와 세션 파일을 열어 기존 계정 고정을 검증한다.
+4. 기존 대화에 연결된 실행 가능한 계정의 로그인과 sandbox를 검증한다.
+5. 기본 계정을 transaction으로 갱신한다.
+6. Teams HTTP listener를 시작한다.
 
-초기 clone과 Codex 인증 확인은 첫 질문에서 수행된다. private Git credential과 전용 Codex 로그인 자동 bootstrap은 아직 없으며 실제 private 저장소 E2E도 실행하지 않았다.
+초기 clone은 첫 질문에서 수행된다. private Git credential과 전용 Codex 로그인 자동 bootstrap은 아직 없으며 실제 private 저장소 E2E도 실행하지 않았다.
 
 ## Git 갱신 규칙
 
@@ -61,9 +67,9 @@ env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/po
 
 ## 세션 운영
 
-- 세션 매핑과 질문·답변·실행 상태는 로컬 persistent volume의 `sessions.sqlite`에 transaction으로 저장한다. WAL, foreign key 검사, 잠금 대기를 활성화한다.
+- 계정 ID·상태·기본값, 대화별 고정 계정, 세션 매핑과 질문·답변·실행 상태는 로컬 persistent volume의 `sessions.sqlite`에 transaction으로 저장한다. 인증정보는 계정 홈에만 둔다. WAL, foreign key 검사, 잠금 대기를 활성화한다.
 - 실행 중인 DB 파일 하나만 복사하지 않는다. 프로세스를 멈추거나 SQLite가 보장하는 백업 절차를 사용한다.
-- 기존 `sessions.json`은 무시한다. 개발용 SQLite v1은 자동 변환하지 않고 시작을 거부한다. 보존이 필요하면 먼저 백업하고 새 DB를 준비한다. 운영 데이터가 생긴 뒤 schema 변경이 필요할 때만 별도 migration을 만든다.
+- 기존 `sessions.json`은 무시한다. 개발용 SQLite v2는 자동 변환하지 않고 시작을 거부한다. 보존이 필요하면 먼저 백업하고 새 DB를 준비한다. 운영 데이터가 생긴 뒤 schema 변경이 필요할 때만 별도 migration을 만든다.
 - 현재 자동 만료·사용자 삭제 기능이 없다. Teams 운영 전 대화·turn·Codex thread·백업의 보관 기간과 삭제 범위를 정하고 함께 구현한다. Git clone은 삭제 대상이 아니다.
 - 세션 저장소 손상 시 자동 초기화하지 않는다. 원본을 보존하고 서비스 준비 상태를 실패로 표시한다.
 
@@ -107,7 +113,7 @@ env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/po
 | --- | --- |
 | Git 인증 실패 | credential helper를 수정하고 수동 sync 확인 |
 | fast-forward 불가 | 원격 branch와 설정을 확인; reset 금지 |
-| Codex 인증 실패 | 전용 인증 상태 확인; Teams에 일반 오류만 반환 |
+| Codex 인증 실패 | 고정 계정 홈에서 재로그인; 다른 계정으로 자동 전환하지 않음 |
 | rate limit | 전체 동시 실행 수를 낮추고 재시도 간격 적용 |
 | thread 재개 실패 | 해당 대화만 새 thread로 교체 |
 | sessions.sqlite 손상 | 서비스 중지, DB와 WAL 파일 보존, 마지막 정상 백업 또는 수동 복구 |
@@ -128,7 +134,7 @@ env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/po
 
 ## 미확정 사항
 
-- private Git credential과 전용 Codex 로그인 자동 bootstrap·시작 시 인증 검증
+- private Git credential과 전용 Codex 로그인 자동 bootstrap
 - 실제 private 저장소·Codex·Teams 요청 서명·응답 E2E
 - Docker image build와 Linux container sandbox preflight
 - 실제 운영 세션 만료와 동시 실행 수는 부하 측정이 필요하다.

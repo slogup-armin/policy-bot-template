@@ -1,7 +1,6 @@
 import { App, ExpressAdapter } from "@microsoft/teams.apps";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { verifyCodexSandbox } from "./codex.mjs";
 import { MAX_MESSAGE_BYTES, createPolicyBotQa, portNumber } from "./server.mjs";
 
 const BUSY_MESSAGE = "현재 처리 중인 질문이 많습니다. 잠시 후 다시 시도해 주세요.";
@@ -199,8 +198,7 @@ async function main() {
   const allowedTeamIds = commaSeparatedIds(process.env.TEAMS_ALLOWED_TEAMS);
   const codexEnv = botCodexEnvironment();
   const dataDirectory = resolve(process.env.DATA_DIR || "data");
-  await verifyCodexSandbox({ dataDirectory, codexEnv });
-  const qa = await createPolicyBotQa({ codexEnv, dataDirectory });
+  const qa = await createPolicyBotQa({ codexEnv, dataDirectory, preflightCodex: true });
   const state = { draining: false };
   const httpAdapter = new ExpressAdapter();
   registerHealthRoute(httpAdapter, state);

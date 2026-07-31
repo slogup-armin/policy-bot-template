@@ -18,6 +18,7 @@ ENV NODE_ENV=production \
   DATA_DIR=/var/lib/policy-bot/data \
   PROJECTS_FILE=/app/config/projects.json \
   POLICY_BOT_CODEX_HOME=/var/lib/policy-bot/codex \
+  POLICY_BOT_CODEX_ACCOUNT_ID=default \
   CODEX_HOME=/var/lib/policy-bot/codex \
   TEAMS_PORT=3978
 

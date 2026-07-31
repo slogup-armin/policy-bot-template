@@ -1,7 +1,14 @@
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { CodexTimeoutError, createCodexQa } from "./codex.mjs";
+import { configuredCodexAccountId } from "./accounts.mjs";
+import {
+  CodexTimeoutError,
+  createCodexClientPool,
+  createCodexQa,
+  verifyCodexLogin,
+  verifyCodexSandbox,
+} from "./codex.mjs";
 import {
   ProjectNotFoundError,
   RepositorySyncError,
@@ -139,12 +146,33 @@ async function createPolicyBotQa({
   dataDirectory = resolve(process.env.DATA_DIR || "data"),
   projectsFile = resolve(process.env.PROJECTS_FILE || "config/projects.json"),
   codexEnv,
+  defaultAccountId = configuredCodexAccountId(codexEnv),
+  loginPreflight = verifyCodexLogin,
+  preflightCodex = false,
+  sandboxPreflight = verifyCodexSandbox,
 } = {}) {
   const projects = await loadProjects(projectsFile);
   const repositories = createRepositoryManager({ dataDirectory, projects });
-  const sessions = createSessionStore({ filePath: join(dataDirectory, "sessions.sqlite") });
+  const clients = createCodexClientPool({ codexEnv });
+  const preflightAccount = async (accountId) => {
+    const accountEnv = clients.environment(accountId);
+    await loginPreflight({ codexEnv: accountEnv });
+    await sandboxPreflight({ dataDirectory, codexEnv: accountEnv });
+  };
+  if (preflightCodex) await preflightAccount(defaultAccountId);
+  const sessions = createSessionStore({
+    filePath: join(dataDirectory, "sessions.sqlite"),
+    defaultAccountId,
+  });
   await sessions.initialize();
-  return createCodexQa({ codexEnv, repositories, sessions });
+  if (preflightCodex) {
+    await Promise.all((await sessions.listAccounts())
+      .filter(({ id, isBound, status }) => id !== defaultAccountId && isBound
+        && (status === "ready" || status === "draining"))
+      .map(({ id }) => preflightAccount(id)));
+  }
+  await sessions.setDefaultAccount(defaultAccountId);
+  return createCodexQa({ codexForAccount: clients.get, repositories, sessions });
 }
 
 function listen(server, port) {

@@ -14,7 +14,7 @@
 - Codex SDK thread ID를 대화별로 저장하고 다음 질문에서 재개한다. 프로세스가 계속 살아 있어야 하는 구조로 만들지 않는다.
 - Codex는 clone을 읽기만 한다. 정책 변경, commit, push, 코드 수정은 지원하지 않는다.
 - 저장소 commit이 하나라도 바뀌면 기존 thread를 폐기하고 새 thread를 시작한다.
-- 첫 버전은 단일 프로세스와 로컬 JSON 세션 저장소를 사용한다. 여러 replica가 필요할 때만 Redis나 DB로 바꾼다.
+- 단일 프로세스와 로컬 SQLite를 사용한다. 여러 replica가 필요할 때만 PostgreSQL로 바꾼다.
 
 ## 현재 구조
 
@@ -34,6 +34,7 @@ policy-bot/
 │   ├── multi-account-conversation-storage.md
 │   └── operations.md
 ├── src/
+│   ├── accounts.mjs
 │   ├── server.mjs
 │   ├── teams.mjs
 │   ├── codex.mjs
@@ -51,7 +52,7 @@ Teams 연결은 `@microsoft/teams.apps` 2.0.14를 사용한다. single-tenant, �
 
 ## 로컬 실행
 
-Node.js 22.12 이상과 로그인된 Codex CLI가 필요하다. 아래 REST 실행은 localhost 개발용이다.
+Node.js 22.13 이상과 로그인된 Codex CLI가 필요하다. 아래 REST 실행은 localhost 개발용이다.
 
 ```bash
 npm ci
@@ -75,18 +76,32 @@ curl -X POST http://127.0.0.1:5050/api/chat \
 `service`, `env`, 저장소 이름은 소문자 영문·숫자와 `._-`만 사용한다.
 첫 질문에서 `data/scopes/<scope-hash>` 아래 정책·코드 저장소를 clone한다.
 이후 질문은 `fetch`와 `pull --ff-only`가 모두 성공한 commit basis로만 답한다.
-세션 매핑과 대화별 질문·답변·실행 상태는 `data/sessions.sqlite`에 저장된다. 기존 `sessions.json`과 개발용 SQLite v1은 가져오지 않는다. Teams 전달 상태는 아직 저장하지 않는다. OpenAI API key는 만들지 않으며 기존 Codex CLI 로그인을 재사용한다.
+계정 목록·대화별 고정 계정·세션 매핑·질문·답변·실행 상태는 `data/sessions.sqlite`에 저장된다. 기존 `sessions.json`과 개발용 SQLite v2는 가져오지 않는다. Teams 전달 상태는 아직 저장하지 않는다. OpenAI API key는 만들지 않으며 기존 Codex CLI 로그인을 재사용한다.
 
-Teams 프로세스는 `.env.example`의 Teams 자격 증명, 고정 `service/env`, allowlist, 개인 홈과 다른 절대 경로의 `POLICY_BOT_CODEX_HOME`을 요구한다. runtime wrapper는 `codex exec --ignore-user-config`를 강제해 사용자 설정을 읽지 않고 인증·thread만 전용 Codex 홈에서 재사용한다. 시작 전에 Codex sandbox preflight가 작업공간 읽기만 허용하고 작업공간 쓰기와 전용 Codex 홈 읽기를 차단하는지 확인한다. Linux에서는 `/proc/1/environ` 읽기 차단도 확인한다. 실패하면 listener를 열지 않는다.
+Teams 프로세스는 `.env.example`의 Teams 자격 증명, 고정 `service/env`, allowlist, 개인 홈과 다른 절대 경로의 `POLICY_BOT_CODEX_HOME`을 요구한다. `POLICY_BOT_CODEX_ACCOUNT_ID`가 신규 대화의 기본 계정을 정한다. runtime wrapper는 `codex exec --ignore-user-config`와 file credential store를 강제한다. 시작 전에 기본 계정과 기존 대화에 연결된 실행 가능한 계정의 로그인 상태·sandbox를 검사한다. 실패하면 listener를 열지 않는다.
 
 전용 로그인은 아직 자동화되지 않았다. 최초 한 번 수동으로 준비한다.
 
 ```bash
-mkdir -p /absolute/path/to/policy-bot-codex-home
-chmod 700 /absolute/path/to/policy-bot-codex-home
-env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/policy-bot-codex-home codex login
-env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/policy-bot-codex-home codex login status
+codex_root=/absolute/path/to/policy-bot-codex-home
+mkdir -p "$codex_root"
+chmod 700 "$codex_root"
+env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" codex --config 'cli_auth_credentials_store="file"' login
+env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" codex --config 'cli_auth_credentials_store="file"' login status
 ```
+
+추가 계정은 별도 홈에 로그인한 뒤 기본 계정 ID를 바꾸고 재시작한다. ID는 소문자 영문·숫자로 시작하고 `._-`를 포함해 64자까지다.
+
+```bash
+account_id=account-b
+account_home="$codex_root/policy-bot-account-homes/$account_id"
+mkdir -p "$account_home"
+chmod 700 "$account_home"
+env HOME="$account_home" CODEX_HOME="$account_home" CODEX_SQLITE_HOME="$account_home" codex --config 'cli_auth_credentials_store="file"' login
+# .env의 POLICY_BOT_CODEX_ACCOUNT_ID=account-b 설정 후 재시작
+```
+
+기본 계정 변경은 신규 대화에만 적용된다. 기존 대화는 SQLite에 저장된 계정과 그 계정의 thread를 계속 사용하며, 인증 실패 시 다른 계정으로 자동 전환하지 않는다.
 
 ```bash
 cp .env.example .env
@@ -98,7 +113,7 @@ npm run start:teams
 
 ## 배포 상태
 
-현재 배포 금지다. macOS에서는 실제 Codex sandbox preflight가 통과했지만 Docker/Linux의 bubblewrap·user namespace 동작과 image build를 검증하지 못했다. private Git 인증, 전용 Codex 로그인 자동 bootstrap·시작 시 인증 검증도 완료되지 않았다. 실제 private 저장소, Codex, Teams 요청 서명·응답을 잇는 E2E는 실행하지 않았다.
+현재 배포 금지다. macOS에서는 실제 Codex sandbox preflight가 통과했지만 Docker/Linux의 bubblewrap·user namespace 동작과 image build를 검증하지 못했다. private Git 인증과 Codex 로그인 자동 bootstrap은 완료되지 않았다. 실제 private 저장소, Codex, Teams 요청 서명·응답을 잇는 E2E는 실행하지 않았다.
 
 `compose.yml`은 비-root, read-only root filesystem, capability 제거, 별도 data·Codex volume, localhost port, health check, 130초 종료 유예를 정의한다. 현재는 다음 정적 검증까지만 허용한다.
 
@@ -112,7 +127,7 @@ docker compose config
 npm test
 ```
 
-2026-07-31 기준 32개 테스트가 통과한다.
+2026-07-31 기준 40개 테스트가 통과한다.
 
 ## 문서
 
