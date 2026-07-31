@@ -162,14 +162,15 @@
 
 1. 세션 매핑을 신규 SQLite 저장소로 교체 — 완료, `sessions.json` 가져오기 없음
 2. 계정별 `CODEX_HOME`과 신규 대화의 계정 고정 — 완료, SQLite 기본 계정 유지
-3. 질문·답변·실행 상태 저장 — 완료, Teams 전달 상태는 미구현
+3. 질문·답변·실행 상태와 Teams 전달 상태 저장 — 완료
 4. device login·계정 상태/기본값 변경과 대화 조회 관리자 웹 — 완료
+5. Teams event 영속 claim과 재시작 중복 방지 — 완료
 
 SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replica가 동시에 쓰거나 고가용성이 필요해질 때 PostgreSQL로 이전한다. MongoDB와 별도 검색 저장소는 추가하지 않는다.
 
-2026-07-31 4차 검증 결과:
+2026-07-31 5차 검증 결과:
 
-- `npm test`: 전체 47개 통과
+- `npm test`: 전체 52개 통과
 - 기본 계정 A→B 변경 후 기존 대화는 A thread 재개, 신규 대화는 B 사용 확인
 - 계정별 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`, client cache, 로그인 preflight 확인
 - 사용 불가 고정 계정의 자동 failover 금지와 실패 기록 확인
@@ -178,11 +179,14 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 - Docker와 같은 Node 22.23 계열에서 내장 `node:sqlite` CRUD 확인
 - app-server device login 완료·취소·검증 실패와 secret 미노출 확인
 - 관리자 token·loopback·same-origin 경계, 계정 변경, 대화 목록·상세 확인
+- v3→v4 additive migration, v1·v2 거부와 Teams event 재시작 중복 방지 확인
+- 관리자 목록·상세의 `pending/delivered/delivery_failed` 표시 확인
 
 ## 이번 범위에서 제외
 
 - 정책 변경·commit·push
 - 기존 계정 ID 재로그인, 계정 삭제, 관리자 SSO·역할 분리
+- Teams 전달 자동 retry와 관리자 수동 resend
 - RAG·vector database
 - Agents SDK·multi-agent handoff
 - 여러 replica와 Redis

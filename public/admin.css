@@ -144,9 +144,10 @@ label { display: block; margin-bottom: 0.45rem; font-size: 0.85rem; font-weight:
 .account-actions button { min-height: 2.25rem; padding: 0.45rem 0.7rem; font-size: 0.82rem; }
 
 .badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 0.3rem 0.55rem; font-size: 0.72rem; font-weight: 800; }
-.badge.ready, .badge.succeeded { color: var(--accent); background: var(--accent-soft); }
+.badge-group { display: inline-flex; flex-wrap: wrap; gap: 0.3rem; }
+.badge.ready, .badge.succeeded, .badge.delivered { color: var(--accent); background: var(--accent-soft); }
 .badge.draining, .badge.pending { color: var(--warning); background: var(--warning-soft); }
-.badge.reauth_required, .badge.disabled, .badge.failed { color: var(--danger); background: var(--danger-soft); }
+.badge.reauth_required, .badge.disabled, .badge.failed, .badge.delivery_failed { color: var(--danger); background: var(--danger-soft); }
 .badge.default { margin-left: 0.35rem; color: #345676; background: #e5eff7; }
 
 .table-wrap { overflow-x: auto; }

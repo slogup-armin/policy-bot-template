@@ -55,7 +55,7 @@ policy-bot/
 └── package.json
 ```
 
-Teams 연결은 `@microsoft/teams.apps` 2.0.14를 사용한다. single-tenant, 사용자·팀 allowlist, DM과 명시적 bot mention, 중복 이벤트 제거, 처리 중 3건 상한을 적용한다. webhook에는 먼저 typing을 반환하고 답변은 proactive message로 전송한다.
+Teams 연결은 `@microsoft/teams.apps` 2.0.14를 사용한다. single-tenant, 사용자·팀 allowlist, DM과 명시적 bot mention, 영속 중복 제거, 처리 중 3건 상한을 적용한다. webhook에는 먼저 typing을 반환하고 답변은 proactive message로 전송한다.
 
 ## 로컬 실행
 
@@ -83,7 +83,11 @@ curl -X POST http://127.0.0.1:5050/api/chat \
 `service`, `env`, 저장소 이름은 소문자 영문·숫자와 `._-`만 사용한다.
 첫 질문에서 `data/scopes/<scope-hash>` 아래 정책·코드 저장소를 clone한다.
 이후 질문은 `fetch`와 `pull --ff-only`가 모두 성공한 commit basis로만 답한다.
-계정 목록·대화별 고정 계정·세션 매핑·질문·답변·실행 상태는 `data/sessions.sqlite`에 저장된다. 기존 `sessions.json`과 개발용 SQLite v2는 가져오지 않는다. Teams 전달 상태는 아직 저장하지 않는다. OpenAI API key는 만들지 않으며 기존 Codex CLI 로그인을 재사용한다.
+계정 목록·대화별 고정 계정·세션 매핑·질문·답변·실행 상태와 Teams event·전달 상태는 SQLite schema v4의 `data/sessions.sqlite`에 저장된다. v3는 `teams_events`를 추가하는 방식으로 v4로 이관하고 v1·v2는 계속 거부한다. 배포 전에 안전하게 백업해야 하며 v4 DB는 v3 바이너리로 rollback할 수 없다. 기존 `sessions.json`은 가져오지 않는다. OpenAI API key는 만들지 않으며 기존 Codex CLI 로그인을 재사용한다.
+
+Teams event는 tenant·conversation·activity ID를 SHA-256한 key로 SQLite에 claim한다. 같은 event는 재시작 후에도 Codex와 turn을 다시 만들지 않는다. 메모리의 10분·1,000건 dedupe는 hot cache일 뿐 영속 claim이 기준이다. 전달 상태 `pending`, `delivered`, `delivery_failed`는 관리자 웹에 표시한다.
+
+Teams API는 exact-once 전송을 보장하지 않는다. 전송 성공 후 상태 저장 전에 중단되면 `pending`이 남으며 자동 재전송하지 않는다. 자동 retry와 수동 resend는 후속 범위다.
 
 Teams 프로세스는 `.env.example`의 Teams 자격 증명, 고정 `service/env`, allowlist, 개인 홈과 다른 절대 경로의 `POLICY_BOT_CODEX_HOME`을 요구한다. `POLICY_BOT_CODEX_ACCOUNT_ID`는 새 `sessions.sqlite`의 최초 기본 계정만 정한다. 이후 기본값은 관리자 웹에서 바꾸고 SQLite에 유지한다. runtime wrapper는 `codex exec --ignore-user-config`와 file credential store를 강제한다. 시작 전에 저장된 기본 계정과 기존 대화에 연결된 실행 가능한 계정의 로그인 상태·sandbox를 검사한다. 실패하면 listener를 열지 않는다.
 
@@ -104,7 +108,7 @@ openssl rand -hex 32
 # 출력값을 .env의 POLICY_BOT_ADMIN_TOKEN에 저장 후 시작
 ```
 
-관리자 토큰 보유자는 모든 질문·답변 원문과 계정 제어 권한을 가진다. 토큰은 URL·SQLite·브라우저 저장소에 넣지 않는다. 기본 지정과 배정 재개 전 로그인·sandbox를 다시 검사한다. 계정 ID는 소문자 영문·숫자로 시작하고 `._-`를 포함해 64자까지다. 기존 계정의 같은 ID 재로그인은 다른 ChatGPT 계정으로 바뀌는 위험 때문에 막는다. 다시 연결할 때는 새 ID를 사용한다.
+관리자 토큰 보유자는 모든 질문·답변 원문, Teams 전달 상태와 계정 제어 권한을 가진다. 토큰은 URL·SQLite·브라우저 저장소에 넣지 않는다. 기본 지정과 배정 재개 전 로그인·sandbox를 다시 검사한다. 계정 ID는 소문자 영문·숫자로 시작하고 `._-`를 포함해 64자까지다. 기존 계정의 같은 ID 재로그인은 다른 ChatGPT 계정으로 바뀌는 위험 때문에 막는다. 다시 연결할 때는 새 ID를 사용한다.
 
 기본 계정 변경은 신규 대화에만 적용된다. 기존 대화는 SQLite에 저장된 계정과 그 계정의 thread를 계속 사용하며, 인증 실패 시 다른 계정으로 자동 전환하지 않는다.
 
@@ -132,7 +136,7 @@ docker compose config
 npm test
 ```
 
-2026-07-31 기준 47개 테스트가 통과한다.
+2026-07-31 기준 52개 테스트가 통과한다.
 
 ## 문서
 

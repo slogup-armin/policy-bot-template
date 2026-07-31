@@ -284,7 +284,10 @@
         cell(conversation.conversationId),
         cell(`${conversation.service} / ${conversation.env}`),
         cell(conversation.accountId),
-        cellNode(statusBadge(conversation.latestStatus || "pending")),
+        cellNode(statusBadges(
+          statusBadge(conversation.latestStatus || "pending"),
+          conversation.latestDeliveryStatus && deliveryBadge(conversation.latestDeliveryStatus),
+        )),
         cell(formatDate(conversation.updatedAt)),
         cellNode(actionButton("보기", () => openConversation(conversation.key), "quiet-button")),
       );
@@ -375,7 +378,11 @@
     const date = document.createElement("time");
     date.dateTime = turn.createdAt;
     date.textContent = formatDate(turn.createdAt);
-    header.append(title, statusBadge(turn.status), date);
+    header.append(
+      title,
+      statusBadges(statusBadge(turn.status), turn.deliveryStatus && deliveryBadge(turn.deliveryStatus)),
+      date,
+    );
     card.append(header, textBlock("질문", turn.question));
     if (turn.answer) card.append(textBlock("답변", turn.answer));
     return card;
@@ -437,6 +444,21 @@
       failed: "실패",
     };
     return badge(labels[status] || status, status);
+  }
+
+  function deliveryBadge(status) {
+    const labels = {
+      pending: "전달 대기",
+      delivered: "전달 완료",
+      delivery_failed: "전달 실패",
+    };
+    return badge(labels[status] || status, status);
+  }
+
+  function statusBadges(...badges) {
+    const group = element("span", "badge-group");
+    group.append(...badges.filter(Boolean));
+    return group;
   }
 
   function badge(text, className) {

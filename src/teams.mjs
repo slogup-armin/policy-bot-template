@@ -1,4 +1,5 @@
 import { App, ExpressAdapter } from "@microsoft/teams.apps";
+import { createHash } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startAdminServer } from "./admin.mjs";
@@ -11,6 +12,7 @@ const LARGE_MESSAGE = "질문이 너무 깁니다.";
 
 function createTeamsMessageHandler({
   qa,
+  eventStore,
   tenantId,
   service,
   env,
@@ -24,6 +26,7 @@ function createTeamsMessageHandler({
   logError = (message) => console.error(message),
 }) {
   if (!qa?.ask) throw new TypeError("qa.ask is required");
+  if (!eventStore?.finishTeamsEvent) throw new TypeError("eventStore.finishTeamsEvent is required");
   if (typeof proactiveSend !== "function") throw new TypeError("proactiveSend is required");
   for (const [name, value] of Object.entries({ tenantId, service, env })) {
     if (!String(value || "").trim()) throw new TypeError(`${name} is required`);
@@ -56,13 +59,16 @@ function createTeamsMessageHandler({
     if (!message) return send(EMPTY_MESSAGE);
     if (Buffer.byteLength(message, "utf8") > MAX_MESSAGE_BYTES) return send(LARGE_MESSAGE);
 
-    pruneRecent(recent, now());
-    const eventKey = `${tenantId}\u0000${activity.conversation.id}\u0000${activity.id}`;
+    const time = now();
+    pruneRecent(recent, time);
+    const eventKey = teamsEventKey(tenantId, activity.conversation.id, activity.id);
     if (recent.has(eventKey)) return;
-    while (recent.size >= maxDedupeEntries) recent.delete(recent.keys().next().value);
-    recent.set(eventKey, now() + dedupeTtlMs);
 
     if (pending >= maxPending) return send(BUSY_MESSAGE);
+
+    while (recent.size >= maxDedupeEntries) recent.delete(recent.keys().next().value);
+    recent.set(eventKey, time + dedupeTtlMs);
+
     pending += 1;
     try {
       await send({ type: "typing" });
@@ -79,12 +85,15 @@ function createTeamsMessageHandler({
     };
     const task = answerInBackground({
       qa,
+      eventStore,
+      eventKey,
       service,
       env,
       message,
       target,
       proactiveSend,
       logError,
+      now,
       signal: abortController.signal,
     })
       .finally(() => {
@@ -108,14 +117,18 @@ function createTeamsMessageHandler({
 
 async function answerInBackground({
   qa,
+  eventStore,
+  eventKey,
   service,
   env,
   message,
   target,
   proactiveSend,
   logError,
+  now,
   signal,
 }) {
+  let answer;
   try {
     const result = await qa.ask({
       service,
@@ -123,20 +136,45 @@ async function answerInBackground({
       conversationId: target.conversationId,
       message,
       signal,
+      eventKey,
     });
-    if (signal.aborted) return;
-    const answer = String(result?.answer || "").trim();
+    if (result?.duplicate || signal.aborted) return;
+    answer = String(result?.answer || "").trim();
     if (!answer) throw new Error("empty answer");
-    await proactiveSend({ ...target, text: answer });
   } catch {
     if (signal.aborted) return;
     logError("Teams question failed");
     try {
       await proactiveSend({ ...target, text: ERROR_MESSAGE });
+      await recordDelivery(eventStore, eventKey, "delivered", now, logError);
     } catch {
       logError("Teams reply failed");
+      await recordDelivery(eventStore, eventKey, "delivery_failed", now, logError);
     }
+    return;
   }
+  try {
+    await proactiveSend({ ...target, text: answer });
+  } catch {
+    logError("Teams reply failed");
+    await recordDelivery(eventStore, eventKey, "delivery_failed", now, logError);
+    return;
+  }
+  await recordDelivery(eventStore, eventKey, "delivered", now, logError);
+}
+
+async function recordDelivery(eventStore, eventKey, status, now, logError) {
+  try {
+    await eventStore.finishTeamsEvent(eventKey, status, new Date(now()).toISOString());
+  } catch {
+    logError("Teams delivery status failed");
+  }
+}
+
+function teamsEventKey(tenantId, conversationId, activityId) {
+  return createHash("sha256")
+    .update(JSON.stringify(["teams-event", tenantId, conversationId, activityId]))
+    .digest("hex");
 }
 
 function trustedActivity(activity, tenantId) {
@@ -215,6 +253,7 @@ async function main() {
     app = new App({ clientId, clientSecret, tenantId, httpServerAdapter: httpAdapter });
     const handler = createTeamsMessageHandler({
       qa: runtime.qa,
+      eventStore: runtime.sessions,
       tenantId,
       service,
       env,
@@ -313,5 +352,6 @@ export {
   registerHealthRoute,
   requiredEnvironment,
   startTeamsApp,
+  teamsEventKey,
   threadRootMessageId,
 };

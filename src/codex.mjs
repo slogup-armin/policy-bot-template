@@ -44,7 +44,7 @@ function createCodexQa({
 
   const queues = new Map();
 
-  function ask({ service, env, conversationId, message, signal }) {
+  function ask({ service, env, conversationId, message, signal, eventKey }) {
     const scope = {
       service: requiredKeyPart(service, "service"),
       env: requiredKeyPart(env, "env"),
@@ -60,7 +60,9 @@ function createCodexQa({
         conversationId: normalizedConversationId,
         question: message,
         createdAt: now().toISOString(),
+        eventKey,
       });
+      if (started.duplicate) return started;
       const { turnId, accountId, accountStatus } = started;
       let completed;
       try {

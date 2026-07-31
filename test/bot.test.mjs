@@ -113,6 +113,75 @@ test("첫 질문을 저장하고 재시작 후 기존 Codex thread를 재개한�
   ]);
 });
 
+test("Teams event claim은 재시작 후 Codex 재실행을 막고 전달 상태를 남긴다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const key = sessionKey({ service: SERVICE, env: ENV, conversationId: "teams-conversation" });
+  const eventKey = "d".repeat(64);
+  const turn = {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "teams-conversation",
+    question: "정책은?",
+    createdAt: "2026-07-31T00:00:00.000Z",
+    eventKey,
+  };
+  const firstStore = createSessionStore({ filePath });
+  const started = await firstStore.startTurn(key, turn);
+  await firstStore.finishTurn(started.turnId, {
+    answer: "답변",
+    completedAt: "2026-07-31T00:00:01.000Z",
+    session: {
+      threadId: "thread-1",
+      basis: BASIS,
+      updatedAt: "2026-07-31T00:00:01.000Z",
+    },
+  });
+
+  const restartedStore = createSessionStore({ filePath });
+  assert.deepEqual(await restartedStore.startTurn(key, turn), {
+    duplicate: true,
+    deliveryStatus: "pending",
+  });
+  await restartedStore.finishTeamsEvent(
+    eventKey,
+    "delivered",
+    "2026-07-31T00:00:02.000Z",
+  );
+  await assert.rejects(
+    restartedStore.finishTeamsEvent(eventKey, "delivery_failed", "2026-07-31T00:00:03.000Z"),
+    SessionStoreError,
+  );
+
+  let syncCalls = 0;
+  const codex = fakeCodex();
+  const duplicate = await createCodexQa({
+    codex,
+    repositories: {
+      async sync() {
+        syncCalls += 1;
+        return { basis: BASIS, workingDirectory: root };
+      },
+    },
+    sessions: restartedStore,
+  }).ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "teams-conversation",
+    message: "정책은?",
+    eventKey,
+  });
+
+  assert.deepEqual(duplicate, { duplicate: true, deliveryStatus: "delivered" });
+  assert.equal(syncCalls, 0);
+  assert.deepEqual(codex.calls, []);
+  const page = await restartedStore.listConversations();
+  const detail = await restartedStore.getConversation(key);
+  assert.equal(page.items[0].latestDeliveryStatus, "delivered");
+  assert.equal(detail.turns.total, 1);
+  assert.equal(detail.turns.items[0].deliveryStatus, "delivered");
+});
+
 test("같은 scope의 동시 질문을 직렬화한다", async () => {
   const root = await temporaryDirectory();
   const codex = fakeCodex({ waitForRelease: true });
@@ -541,6 +610,35 @@ test("개발용 SQLite v2 schema를 자동 변경하지 않는다", async () => 
   const unchanged = new DatabaseSync(filePath);
   assert.equal(unchanged.prepare("PRAGMA user_version").get().user_version, 2);
   unchanged.close();
+});
+
+test("운영 SQLite v3 schema를 데이터 보존하며 v4로 이관한다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const key = sessionKey({ service: SERVICE, env: ENV, conversationId: "migrated" });
+  const oldStore = createSessionStore({ filePath, defaultAccountId: "account-a" });
+  const { turnId } = await oldStore.startTurn(key, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "migrated",
+    question: "기존 질문",
+    createdAt: "2026-07-30T00:00:00.000Z",
+  });
+  await oldStore.finishTurn(turnId, { completedAt: "2026-07-30T00:00:01.000Z" });
+  const downgrade = new DatabaseSync(filePath);
+  downgrade.exec("DROP TABLE teams_events; PRAGMA user_version = 3");
+  downgrade.close();
+
+  const migratedStore = createSessionStore({ filePath, defaultAccountId: "ignored" });
+  await migratedStore.initialize();
+
+  const migrated = new DatabaseSync(filePath);
+  assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 4);
+  assert.equal(migrated.prepare("SELECT count(*) AS count FROM teams_events").get().count, 0);
+  assert.equal(migrated.prepare("SELECT count(*) AS count FROM turns").get().count, 1);
+  assert.equal(migrated.prepare("SELECT account_id FROM conversations WHERE session_key = ?")
+    .get(key).account_id, "account-a");
+  migrated.close();
 });
 
 test("Codex 자식 환경에서 일반 secret을 제외한다", () => {

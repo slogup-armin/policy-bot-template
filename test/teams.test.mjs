@@ -11,6 +11,7 @@ import {
   registerHealthRoute,
   requiredEnvironment,
   startTeamsApp,
+  teamsEventKey,
   threadRootMessageId,
 } from "../src/teams.mjs";
 
@@ -35,12 +36,17 @@ test("DM 질문을 백그라운드에서 답하고 Teams conversation을 세션 
     env: ENV,
     conversationId: "conversation-1",
     message: "정책은?",
+    eventKey: teamsEventKey(TENANT_ID, "conversation-1", "100"),
   });
   assert.deepEqual(harness.proactive, [{
     conversationId: "conversation-1",
     conversationType: "personal",
     rootMessageId: "100",
     text: "근거 답변",
+  }]);
+  assert.deepEqual(harness.deliveries.map(({ eventKey, status }) => ({ eventKey, status })), [{
+    eventKey: teamsEventKey(TENANT_ID, "conversation-1", "100"),
+    status: "delivered",
   }]);
 });
 
@@ -86,7 +92,7 @@ test("다른 tenant, 빈 질문, 과대 질문을 Codex에 보내지 않는다",
 
 test("동시 중복 activity는 한 번만 처리한다", async () => {
   const gate = deferred();
-  const harness = createHarness({ qa: { ask: () => gate.promise } });
+  const harness = createHarness({ qa: { ask: () => gate.promise }, maxPending: 1 });
   const incoming = activity({ id: "duplicate" });
 
   await Promise.all([
@@ -96,6 +102,9 @@ test("동시 중복 activity는 한 번만 처리한다", async () => {
   assert.equal(harness.calls.length, 1);
   assert.deepEqual(harness.sent, [{ type: "typing" }]);
 
+  await harness.handler.handle(harness.context(incoming));
+  assert.deepEqual(harness.sent, [{ type: "typing" }]);
+
   gate.resolve({ answer: "답" });
   await harness.handler.waitForIdle();
 });
@@ -103,7 +112,9 @@ test("동시 중복 activity는 한 번만 처리한다", async () => {
 test("outstanding 한도를 넘으면 busy 응답한다", async () => {
   const gates = [deferred(), deferred(), deferred()];
   let index = 0;
-  const harness = createHarness({ qa: { ask: () => gates[index++].promise } });
+  const harness = createHarness({
+    qa: { ask: () => gates[index++]?.promise || Promise.resolve({ answer: "답" }) },
+  });
 
   await Promise.all(["1", "2", "3"].map((id) => (
     harness.handler.handle(harness.context(activity({ id })))
@@ -114,6 +125,9 @@ test("outstanding 한도를 넘으면 busy 응답한다", async () => {
 
   for (const gate of gates) gate.resolve({ answer: "답" });
   await harness.handler.waitForIdle();
+  await harness.handler.handle(harness.context(activity({ id: "4" })));
+  await harness.handler.waitForIdle();
+  assert.equal(harness.calls.length, 4);
 });
 
 test("내부 오류 내용은 사용자 응답과 로그에 노출하지 않는다", async () => {
@@ -126,8 +140,46 @@ test("내부 오류 내용은 사용자 응답과 로그에 노출하지 않는�
   await harness.handler.waitForIdle();
 
   assert.equal(harness.proactive[0].text, ERROR_MESSAGE);
+  assert.equal(harness.deliveries[0].status, "delivered");
   assert.equal(JSON.stringify(harness.proactive).includes(secret), false);
   assert.equal(harness.logs.join(" ").includes(secret), false);
+});
+
+test("답변 전송 실패는 오류 안내를 중복 전송하지 않고 실패로 기록한다", async () => {
+  const harness = createHarness({
+    sendProactively: async () => { throw new Error("Teams unavailable"); },
+  });
+
+  await harness.handler.handle(harness.context(activity()));
+  await harness.handler.waitForIdle();
+
+  assert.equal(harness.proactive.length, 1);
+  assert.equal(harness.proactive[0].text, "답");
+  assert.equal(harness.deliveries[0].status, "delivery_failed");
+  assert.deepEqual(harness.logs, ["Teams reply failed"]);
+});
+
+test("전달 상태 저장 실패는 성공한 답변을 다시 보내지 않는다", async () => {
+  const harness = createHarness({
+    eventStore: { async finishTeamsEvent() { throw new Error("database unavailable"); } },
+  });
+
+  await harness.handler.handle(harness.context(activity()));
+  await harness.handler.waitForIdle();
+
+  assert.equal(harness.proactive.length, 1);
+  assert.deepEqual(harness.logs, ["Teams delivery status failed"]);
+});
+
+test("영속 중복 판정은 Codex 답변과 전달을 다시 실행하지 않는다", async () => {
+  const harness = createHarness({ qa: { ask: async () => ({ duplicate: true }) } });
+
+  await harness.handler.handle(harness.context(activity()));
+  await harness.handler.waitForIdle();
+
+  assert.equal(harness.calls.length, 1);
+  assert.deepEqual(harness.proactive, []);
+  assert.deepEqual(harness.deliveries, []);
 });
 
 test("종료 시 진행 질문을 abort하고 새 질문을 받지 않는다", async () => {
@@ -183,8 +235,14 @@ test("필수 환경과 thread root를 검증한다", () => {
 
   assert.equal(threadRootMessageId(activity({ replyToId: "90" })), "90");
   assert.equal(threadRootMessageId(activity()), "100");
+  assert.match(teamsEventKey(TENANT_ID, "conversation-1", "100"), /^[a-f0-9]{64}$/);
+  assert.notEqual(
+    teamsEventKey(TENANT_ID, "conversation-1", "100"),
+    teamsEventKey(TENANT_ID, "conversation-2", "100"),
+  );
   assert.throws(() => createTeamsMessageHandler({
     qa: { ask() {} },
+    eventStore: { finishTeamsEvent() {} },
     tenantId: TENANT_ID,
     service: SERVICE,
     env: ENV,
@@ -237,25 +295,39 @@ test("draining health와 종료 순서를 보장한다", async () => {
 
 function createHarness({
   qa = { ask: async () => ({ answer: "답" }) },
+  eventStore = null,
+  sendProactively = async () => {},
   allowedUserIds = ["user-aad-1"],
   allowedTeamIds = [],
+  maxPending = 3,
 } = {}) {
   const calls = [];
   const proactive = [];
   const sent = [];
   const logs = [];
+  const deliveries = [];
   const handler = createTeamsMessageHandler({
     qa: { ask: async (input) => (calls.push(input), qa.ask(input)) },
+    eventStore: eventStore || {
+      async finishTeamsEvent(eventKey, status, completedAt) {
+        deliveries.push({ eventKey, status, completedAt });
+      },
+    },
     tenantId: TENANT_ID,
     service: SERVICE,
     env: ENV,
+    maxPending,
     allowedUserIds,
     allowedTeamIds,
-    proactiveSend: async (value) => { proactive.push(value); },
+    proactiveSend: async (value) => {
+      proactive.push(value);
+      await sendProactively(value);
+    },
     logError: (message) => { logs.push(message); },
   });
   return {
     calls,
+    deliveries,
     proactive,
     sent,
     logs,

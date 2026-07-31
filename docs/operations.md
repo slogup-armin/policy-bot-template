@@ -89,7 +89,8 @@ openssl rand -hex 32
 
 - 계정 ID·상태·기본값, 대화별 고정 계정, 세션 매핑과 질문·답변·실행 상태는 로컬 persistent volume의 `sessions.sqlite`에 transaction으로 저장한다. 인증정보는 계정 홈에만 둔다. WAL, foreign key 검사, 잠금 대기를 활성화한다.
 - 실행 중인 DB 파일 하나만 복사하지 않는다. 프로세스를 멈추거나 SQLite가 보장하는 백업 절차를 사용한다.
-- 기존 `sessions.json`은 무시한다. 개발용 SQLite v2는 자동 변환하지 않고 시작을 거부한다. 보존이 필요하면 먼저 백업하고 새 DB를 준비한다. 운영 데이터가 생긴 뒤 schema 변경이 필요할 때만 별도 migration을 만든다.
+- schema v4는 v3의 기존 row를 검증한 뒤 `teams_events`만 transaction으로 추가한다. 배포 전 프로세스를 멈추거나 SQLite가 보장하는 방식으로 DB·WAL을 안전하게 백업한다. v1·v2는 계속 거부하고 기존 `sessions.json`은 무시한다.
+- v4 DB는 v3 바이너리로 rollback할 수 없다. 코드 rollback은 이관 전 백업을 복원할 때만 수행한다.
 - 현재 자동 만료·사용자 삭제 기능이 없다. Teams 운영 전 대화·turn·Codex thread·백업의 보관 기간과 삭제 범위를 정하고 함께 구현한다. Git clone은 삭제 대상이 아니다.
 - 세션 저장소 손상 시 자동 초기화하지 않는다. 원본을 보존하고 서비스 준비 상태를 실패로 표시한다.
 
@@ -103,7 +104,7 @@ openssl rand -hex 32
 | Codex turn timeout | 120초 | 저장소 규모별 측정 후 |
 | scope별 Codex 실행 | 1개 | immutable checkout이 필요해질 때 재설계 |
 | Teams 처리 중 요청 | 프로세스당 3개 | 부하 측정 후 |
-| Teams 중복 event | 10분, 최대 1,000개 | 재전송 패턴 측정 후 |
+| Teams 중복 event hot cache | 10분, 최대 1,000개 | 영속 claim이 기준이며 재전송 패턴 측정 후 조정 |
 | 세션 만료 | 미구현 | Teams 운영 전 보관 정책 결정 |
 
 물리 호스트와 API 한도에 따라 동시 실행 수는 조정 가능하게 둔다.
@@ -138,7 +139,9 @@ openssl rand -hex 32
 | rate limit | 전체 동시 실행 수를 낮추고 재시도 간격 적용 |
 | thread 재개 실패 | 해당 대화만 새 thread로 교체 |
 | sessions.sqlite 손상 | 서비스 중지, DB와 WAL 파일 보존, 마지막 정상 백업 또는 수동 복구 |
-| Teams 중복 이벤트 | webhook event ID dedupe 상태 확인 |
+| Teams 중복 이벤트 | SHA-256 event key의 SQLite claim 확인; 메모리 cache만으로 판정하지 않음 |
+| 전달 상태가 `pending`에 머묾 | 자동 재전송 금지; Teams 전달 여부를 확인하고 후속 수동 resend 기능 전까지 상태 보존 |
+| 전달 상태가 `delivery_failed` | 답변 기록을 보존하고 Teams 장애 확인; 자동 retry 없음 |
 | sandbox preflight 실패 | listener를 열지 말고 Docker user namespace·bubblewrap·permission profile 확인 |
 
 ## 종료 절차
@@ -149,9 +152,8 @@ openssl rand -hex 32
 
 - 현재 배포 금지다. Docker/Linux의 bubblewrap·user namespace 동작과 image build가 검증되지 않았다.
 - 앱 image와 dependency lockfile을 함께 버전 관리한다.
-- 배포 전 테스트, image build, read-only sandbox 확인을 실행한다.
-- 롤백은 이전 image로만 수행한다. clone이나 세션 volume을 자동 삭제하지 않는다.
-- schema 변경이 필요해지면 이전 버전이 읽을 수 있는지 먼저 검증한다.
+- 배포 전 테스트, image build, read-only sandbox 확인과 SQLite 안전 백업을 실행한다.
+- v4 이관 후 v3 image만 되돌리지 않는다. 필요하면 서비스를 멈추고 이관 전 DB 백업과 v3 image를 함께 복원한다. clone volume은 삭제하지 않는다.
 
 ## 미확정 사항
 
@@ -161,4 +163,5 @@ openssl rand -hex 32
 - 실제 운영 세션 만료와 동시 실행 수는 부하 측정이 필요하다.
 - 질문·답변은 SQLite에 저장된다. 실제 Teams 운영 전 보관 기간, 접근 권한, 개인정보 처리를 확정해야 한다.
 - 관리자 token은 임시 단일 역할이다. 운영 공유 전 SSO와 관리·원문 열람 권한을 분리해야 한다.
+- Teams 전달 자동 retry와 관리자 수동 resend는 후속 범위다.
 - 정책 Push 직후 알림이나 선제 동기화는 Q&A 안정화 후 필요성을 판단한다.

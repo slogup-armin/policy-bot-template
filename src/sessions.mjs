@@ -3,8 +3,9 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { normalizeCodexAccountId } from "./accounts.mjs";
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const ACCOUNT_STATUSES = new Set(["ready", "draining", "reauth_required", "disabled"]);
+const DELIVERY_STATUSES = new Set(["pending", "delivered", "delivery_failed"]);
 
 class SessionStoreError extends Error {
   constructor(message, cause) {
@@ -43,6 +44,15 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
     try {
       const db = await connection();
       return transaction(db, () => {
+        if (turn.eventKey) {
+          const claimed = db.prepare(`SELECT t.session_key, e.delivery_status
+            FROM teams_events e JOIN turns t ON t.id = e.turn_id
+            WHERE e.event_key = ?`).get(turn.eventKey);
+          if (claimed) {
+            if (claimed.session_key !== key) throw new TypeError("Teams event key collision");
+            return { duplicate: true, deliveryStatus: claimed.delivery_status };
+          }
+        }
         const existing = db.prepare(`SELECT c.service, c.environment,
             c.provider_conversation_id, c.account_id, a.status AS account_status
           FROM conversations c JOIN accounts a ON a.account_id = c.account_id
@@ -80,8 +90,15 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
             session_key, status, question, created_at
           ) VALUES (?, 'pending', ?, ?)`)
           .run(key, turn.question, turn.createdAt);
+        const turnId = Number(result.lastInsertRowid);
+        if (turn.eventKey) {
+          db.prepare(`INSERT INTO teams_events (
+              event_key, turn_id, delivery_status, created_at, updated_at
+            ) VALUES (?, ?, 'pending', ?, ?)`)
+            .run(turn.eventKey, turnId, turn.createdAt, turn.createdAt);
+        }
         return {
-          turnId: Number(result.lastInsertRowid),
+          turnId,
           accountId: account.id,
           accountStatus: account.status,
         };
@@ -123,6 +140,21 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
       });
     } catch (error) {
       throw storageError("대화 기록을 완료할 수 없습니다.", error);
+    }
+  }
+
+  async function finishTeamsEvent(eventKey, status, completedAt) {
+    const normalizedKey = normalizeEventKey(eventKey);
+    const normalizedStatus = normalizeDeliveryStatus(status, false);
+    const timestamp = normalizeTimestamp(completedAt);
+    try {
+      const result = (await connection()).prepare(`UPDATE teams_events
+        SET delivery_status = ?, updated_at = ?
+        WHERE event_key = ? AND delivery_status = 'pending'`)
+        .run(normalizedStatus, timestamp, normalizedKey);
+      if (result.changes !== 1) throw new TypeError("invalid Teams event state");
+    } catch (error) {
+      throw storageError("Teams 전달 상태를 저장할 수 없습니다.", error);
     }
   }
 
@@ -196,7 +228,11 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
           c.provider_conversation_id, c.account_id, c.created_at, c.updated_at,
           (SELECT COUNT(*) FROM turns t WHERE t.session_key = c.session_key) AS turn_count,
           (SELECT status FROM turns t WHERE t.session_key = c.session_key
-            ORDER BY id DESC LIMIT 1) AS latest_status
+            ORDER BY id DESC LIMIT 1) AS latest_status,
+          (SELECT e.delivery_status FROM turns t
+            LEFT JOIN teams_events e ON e.turn_id = t.id
+            WHERE t.session_key = c.session_key ORDER BY t.id DESC LIMIT 1)
+            AS latest_delivery_status
         FROM conversations c
         WHERE (? IS NULL OR c.updated_at < ?
           OR (c.updated_at = ? AND c.session_key < ?))
@@ -221,14 +257,19 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
           c.provider_conversation_id, c.account_id, c.created_at, c.updated_at,
           (SELECT COUNT(*) FROM turns t WHERE t.session_key = c.session_key) AS turn_count,
           (SELECT status FROM turns t WHERE t.session_key = c.session_key
-            ORDER BY id DESC LIMIT 1) AS latest_status
+            ORDER BY id DESC LIMIT 1) AS latest_status,
+          (SELECT e.delivery_status FROM turns t
+            LEFT JOIN teams_events e ON e.turn_id = t.id
+            WHERE t.session_key = c.session_key ORDER BY t.id DESC LIMIT 1)
+            AS latest_delivery_status
         FROM conversations c WHERE c.session_key = ?`).get(key);
       if (!row) return null;
       const conversation = conversationFromRow(row);
-      const rows = db.prepare(`SELECT id, status, question, answer, thread_id,
-          basis_json, created_at, completed_at FROM turns
-        WHERE session_key = ? AND (? IS NULL OR id < ?)
-        ORDER BY id DESC LIMIT ?`)
+      const rows = db.prepare(`SELECT t.id, t.status, t.question, t.answer, t.thread_id,
+          t.basis_json, t.created_at, t.completed_at, e.delivery_status
+        FROM turns t LEFT JOIN teams_events e ON e.turn_id = t.id
+        WHERE t.session_key = ? AND (? IS NULL OR t.id < ?)
+        ORDER BY t.id DESC LIMIT ?`)
         .all(key, beforeTurnId, beforeTurnId, limit + 1);
       const hasMore = rows.length > limit;
       const items = rows.slice(0, limit).map(conversationTurnFromRow);
@@ -259,6 +300,7 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
 
   return {
     finishTurn,
+    finishTeamsEvent,
     get,
     getConversation,
     initialize,
@@ -308,7 +350,19 @@ async function openDatabase(filePath, defaultAccountId) {
 function initializeSchema(database, defaultAccountId) {
   const version = database.prepare("PRAGMA user_version").get().user_version;
   if (version === SCHEMA_VERSION) return;
-  // ponytail: 운영 데이터가 없는 이전 schema는 변환하지 않는다. 운영 후 변경부터 migration을 추가한다.
+  if (version === 3) {
+    if (database.prepare("PRAGMA quick_check").get().quick_check !== "ok"
+      || database.prepare("PRAGMA foreign_key_check").get()) {
+      throw new TypeError("invalid session database");
+    }
+    validateRows(database, { includeTeamsEvents: false });
+    transaction(database, () => {
+      createTeamsEventsSchema(database);
+      database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    });
+    return;
+  }
+  // ponytail: v3만 운영 predecessor다. 데이터 없는 v1/v2 개발 schema는 변환하지 않는다.
   if (version !== 0) throw new TypeError("unsupported session schema");
   const existingTable = database.prepare(`SELECT name FROM sqlite_schema
     WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1`).get();
@@ -361,6 +415,7 @@ function initializeSchema(database, defaultAccountId) {
       )
     ) STRICT;
     CREATE INDEX turns_session_id ON turns(session_key, id);`);
+    createTeamsEventsSchema(database);
     database.prepare(`INSERT INTO accounts (
         account_id, status, is_default, created_at, updated_at
       ) VALUES (?, 'ready', 1, ?, ?)`)
@@ -369,7 +424,19 @@ function initializeSchema(database, defaultAccountId) {
   });
 }
 
-function validateRows(database) {
+function createTeamsEventsSchema(database) {
+  database.exec(`CREATE TABLE teams_events (
+    event_key TEXT PRIMARY KEY
+      CHECK(length(event_key) = 64 AND event_key NOT GLOB '*[^0-9a-f]*'),
+    turn_id INTEGER NOT NULL UNIQUE REFERENCES turns(id) ON DELETE CASCADE,
+    delivery_status TEXT NOT NULL
+      CHECK(delivery_status IN ('pending', 'delivered', 'delivery_failed')),
+    created_at TEXT NOT NULL CHECK(length(created_at) > 0),
+    updated_at TEXT NOT NULL CHECK(length(updated_at) > 0)
+  ) STRICT;`);
+}
+
+function validateRows(database, { includeTeamsEvents = true } = {}) {
   const accounts = database.prepare(`SELECT account_id, status, is_default, created_at, updated_at
     FROM accounts ORDER BY account_id`).all().map(accountFromRow);
   if (accounts.filter(({ isDefault }) => isDefault).length !== 1) {
@@ -392,6 +459,12 @@ function validateRows(database) {
   for (const row of database.prepare(`SELECT id, status, question, answer, thread_id,
       basis_json, created_at, completed_at FROM turns`).all()) {
     turnFromRow(row);
+  }
+  if (includeTeamsEvents) {
+    for (const row of database.prepare(`SELECT event_key, turn_id, delivery_status,
+        created_at, updated_at FROM teams_events`).all()) {
+      teamsEventFromRow(row);
+    }
   }
 }
 
@@ -430,6 +503,9 @@ function accountFromRow(row) {
 function conversationFromRow(row) {
   assertSessionKey(row.session_key);
   const turnCount = Number(row.turn_count);
+  const latestDeliveryStatus = row.latest_delivery_status === null
+    ? null
+    : normalizeDeliveryStatus(row.latest_delivery_status);
   if (!Number.isSafeInteger(turnCount) || turnCount < 0
     || (row.latest_status !== null && !["pending", "succeeded", "failed"].includes(row.latest_status))) {
     throw new TypeError("invalid conversation summary");
@@ -441,6 +517,7 @@ function conversationFromRow(row) {
     conversationId: requiredText(row.provider_conversation_id, "conversationId"),
     accountId: normalizeCodexAccountId(row.account_id),
     latestStatus: row.latest_status,
+    latestDeliveryStatus,
     turnCount,
     createdAt: normalizeTimestamp(row.created_at),
     updatedAt: normalizeTimestamp(row.updated_at),
@@ -483,6 +560,9 @@ function turnFromRow(row) {
   const basis = row.basis_json === null ? null : normalizeBasis(JSON.parse(row.basis_json));
   const createdAt = normalizeTimestamp(row.created_at);
   const completedAt = row.completed_at === null ? null : normalizeTimestamp(row.completed_at);
+  const deliveryStatus = Object.hasOwn(row, "delivery_status")
+    ? row.delivery_status === null ? null : normalizeDeliveryStatus(row.delivery_status)
+    : undefined;
   if ((row.status === "pending"
       && (answer !== null || threadId !== null || basis !== null || completedAt !== null))
     || (row.status === "succeeded" && (answer === null || threadId === null || completedAt === null))
@@ -490,7 +570,17 @@ function turnFromRow(row) {
       && (answer !== null || threadId !== null || basis !== null || completedAt === null))) {
     throw new TypeError("invalid turn record");
   }
-  return { id: row.id, status: row.status, question, answer, threadId, basis, createdAt, completedAt };
+  return {
+    id: row.id,
+    status: row.status,
+    question,
+    answer,
+    threadId,
+    basis,
+    createdAt,
+    completedAt,
+    ...(deliveryStatus !== undefined ? { deliveryStatus } : {}),
+  };
 }
 
 function conversationTurnFromRow(row) {
@@ -500,15 +590,38 @@ function conversationTurnFromRow(row) {
     status: turn.status,
     question: turn.question,
     answer: turn.answer,
+    deliveryStatus: turn.deliveryStatus,
     createdAt: turn.createdAt,
     completedAt: turn.completedAt,
   };
+}
+
+function teamsEventFromRow(row) {
+  normalizeEventKey(row.event_key);
+  assertTurnId(row.turn_id);
+  normalizeDeliveryStatus(row.delivery_status);
+  normalizeTimestamp(row.created_at);
+  normalizeTimestamp(row.updated_at);
 }
 
 function normalizeAccountStatus(value) {
   const status = String(value || "");
   if (!ACCOUNT_STATUSES.has(status)) throw new TypeError("invalid Codex account status");
   return status;
+}
+
+function normalizeDeliveryStatus(value, allowPending = true) {
+  const status = String(value || "");
+  if (!DELIVERY_STATUSES.has(status) || (!allowPending && status === "pending")) {
+    throw new TypeError("invalid Teams delivery status");
+  }
+  return status;
+}
+
+function normalizeEventKey(value) {
+  const key = String(value || "");
+  if (!/^[a-f0-9]{64}$/.test(key)) throw new TypeError("invalid Teams event key");
+  return key;
 }
 
 function normalizeConversationPage({ limit = 50, beforeUpdatedAt = null, beforeKey = null } = {}) {
@@ -538,6 +651,7 @@ function normalizeNewTurn(value) {
     conversationId: requiredText(value.conversationId, "conversationId"),
     question: requiredText(value.question, "question"),
     createdAt: normalizeTimestamp(value.createdAt),
+    eventKey: value.eventKey == null ? null : normalizeEventKey(value.eventKey),
   };
 }
 

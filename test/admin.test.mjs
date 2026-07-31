@@ -197,8 +197,14 @@ test("관리자 API가 token, loopback, same-origin 뒤에서 계정과 대화�
     conversationId: "teams-conversation",
     question: "정책은?",
     createdAt: "2026-07-31T00:00:00.000Z",
+    eventKey: "e".repeat(64),
   });
   await sessions.finishTurn(turnId, { completedAt: "2026-07-31T00:00:01.000Z" });
+  await sessions.finishTeamsEvent(
+    "e".repeat(64),
+    "delivery_failed",
+    "2026-07-31T00:00:02.000Z",
+  );
   await sessions.registerAccount("account-b");
   await sessions.setAccountStatus("account-b", "ready");
   const token = "a".repeat(32);
@@ -271,13 +277,16 @@ test("관리자 API가 token, loopback, same-origin 뒤에서 계정과 대화�
     url: "/api/admin/conversations?limit=10",
     token,
   });
-  assert.equal(JSON.parse(conversations.body).data.items[0].conversationId, "teams-conversation");
+  const conversation = JSON.parse(conversations.body).data.items[0];
+  assert.equal(conversation.conversationId, "teams-conversation");
+  assert.equal(conversation.latestDeliveryStatus, "delivery_failed");
   const detail = await adminRequest(handler, {
     url: `/api/admin/conversations/${key}?limit=10`,
     token,
   });
   const detailData = JSON.parse(detail.body).data;
   assert.equal(detailData.turns.items[0].question, "정책은?");
+  assert.equal(detailData.turns.items[0].deliveryStatus, "delivery_failed");
   assert.equal(Object.hasOwn(detailData.turns.items[0], "threadId"), false);
 
   const login = await adminRequest(handler, {
