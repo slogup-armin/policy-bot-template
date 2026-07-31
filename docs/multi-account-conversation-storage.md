@@ -81,6 +81,8 @@ SQLite에 질문을 저장하지 못하면 Codex를 실행하지 않는다. Code
 
 `draining` 계정은 새 대화를 받지 않지만 기존 대화는 처리한다. 인증이 끊긴 기존 계정을 다른 계정으로 자동 교체하지 않는다.
 
+현재 구현은 실행 전 상태를 `pending` 하나로 저장하고 최종 `succeeded` 또는 `failed`로 바꾼다. 세부 queue·running 상태와 Teams 전달 상태는 아직 저장하지 않는다.
+
 ## 5. 토큰·임시 저장·대화 저장 초안
 
 SQLite에는 Teams 대화 식별자, 메시지 식별자, 질문·답변, 실행 상태, Codex thread ID, 고정 계정 ID, commit basis와 시각을 저장한다. Teams 원본 payload 전체 대신 재처리와 감사에 필요한 필드만 저장한다.
@@ -109,7 +111,7 @@ SQLite 운영 기본값은 다음과 같다.
 
 ## 6. 기존 코드·외부 응답 정합성 체크
 
-- `src/sessions.mjs`는 Teams 대화와 `threadId`, basis를 `sessions.sqlite`에 저장한다. 운영 데이터가 없어 `sessions.json` 가져오기는 지원하지 않는다. 질문·답변 원문과 계정 고정은 아직 저장하지 않는다.
+- `src/sessions.mjs`는 대화 식별자, 질문·답변, 실행 상태, 당시 thread ID·basis와 현재 세션 매핑을 `sessions.sqlite`에 저장한다. 운영 데이터가 없어 `sessions.json`과 개발용 SQLite v1 가져오기는 지원하지 않는다. Teams 메시지 ID·전달 상태와 계정 고정은 아직 저장하지 않는다.
 - 현재 `src/codex.mjs`와 운영 환경은 단일 전용 `POLICY_BOT_CODEX_HOME`을 사용한다. 다계정에서는 실행마다 저장된 계정의 홈을 명시해야 한다.
 - `codex-error-analyzer`의 `src/integrations/codex-accounts.mjs`는 계정별 홈 생성과 device login 흐름을 참고할 수 있다. 전역 활성 계정 방식은 대화별 고정에 맞지 않으므로 가져오지 않는다.
 - Teams 중복 event 메모리 처리는 재시작 후 사라진다. 영속 메시지 식별자로 같은 event의 대화와 실행이 중복 생성되지 않게 해야 한다.

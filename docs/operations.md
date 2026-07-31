@@ -61,13 +61,11 @@ env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/po
 
 ## 세션 운영
 
-- 세션 매핑은 로컬 persistent volume의 `sessions.sqlite`에 단일 UPSERT로 저장한다. WAL, foreign key 검사, 잠금 대기를 활성화한다.
+- 세션 매핑과 질문·답변·실행 상태는 로컬 persistent volume의 `sessions.sqlite`에 transaction으로 저장한다. WAL, foreign key 검사, 잠금 대기를 활성화한다.
 - 실행 중인 DB 파일 하나만 복사하지 않는다. 프로세스를 멈추거나 SQLite가 보장하는 백업 절차를 사용한다.
-- 기존 `sessions.json`은 가져오지 않는다. 운영 데이터가 생긴 뒤 schema 변경이 필요할 때만 별도 migration을 만든다.
-- 현재 자동 만료가 없다. Teams 운영 전 mapping과 Codex thread 기록의 보관 기간을 정한다.
-- 만료 세션은 thread ID 매핑만 제거한다. Git clone은 제거하지 않는다.
+- 기존 `sessions.json`은 무시한다. 개발용 SQLite v1은 자동 변환하지 않고 시작을 거부한다. 보존이 필요하면 먼저 백업하고 새 DB를 준비한다. 운영 데이터가 생긴 뒤 schema 변경이 필요할 때만 별도 migration을 만든다.
+- 현재 자동 만료·사용자 삭제 기능이 없다. Teams 운영 전 대화·turn·Codex thread·백업의 보관 기간과 삭제 범위를 정하고 함께 구현한다. Git clone은 삭제 대상이 아니다.
 - 세션 저장소 손상 시 자동 초기화하지 않는다. 원본을 보존하고 서비스 준비 상태를 실패로 표시한다.
-- 사용자 요청이 있으면 해당 대화의 thread 매핑만 삭제한다.
 
 단일 프로세스가 한계인 증거가 생기기 전에는 Redis를 추가하지 않는다.
 
@@ -134,5 +132,5 @@ env HOME=/absolute/path/to/policy-bot-codex-home CODEX_HOME=/absolute/path/to/po
 - 실제 private 저장소·Codex·Teams 요청 서명·응답 E2E
 - Docker image build와 Linux container sandbox preflight
 - 실제 운영 세션 만료와 동시 실행 수는 부하 측정이 필요하다.
-- 5단계에서 질문·답변을 SQLite에 저장한다. 구현 전 보관 기간, 접근 권한, 개인정보 처리를 확정해야 한다.
+- 질문·답변은 SQLite에 저장된다. 실제 Teams 운영 전 보관 기간, 접근 권한, 개인정보 처리를 확정해야 한다.
 - 정책 Push 직후 알림이나 선제 동기화는 Q&A 안정화 후 필요성을 판단한다.

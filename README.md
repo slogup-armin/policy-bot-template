@@ -75,7 +75,7 @@ curl -X POST http://127.0.0.1:5050/api/chat \
 `service`, `env`, 저장소 이름은 소문자 영문·숫자와 `._-`만 사용한다.
 첫 질문에서 `data/scopes/<scope-hash>` 아래 정책·코드 저장소를 clone한다.
 이후 질문은 `fetch`와 `pull --ff-only`가 모두 성공한 commit basis로만 답한다.
-세션 매핑은 `data/sessions.sqlite`에 저장된다. 기존 `sessions.json`은 가져오지 않고 무시한다. 질문·답변 원문 저장은 다음 단계다. OpenAI API key는 만들지 않으며 기존 Codex CLI 로그인을 재사용한다.
+세션 매핑과 대화별 질문·답변·실행 상태는 `data/sessions.sqlite`에 저장된다. 기존 `sessions.json`과 개발용 SQLite v1은 가져오지 않는다. Teams 전달 상태는 아직 저장하지 않는다. OpenAI API key는 만들지 않으며 기존 Codex CLI 로그인을 재사용한다.
 
 Teams 프로세스는 `.env.example`의 Teams 자격 증명, 고정 `service/env`, allowlist, 개인 홈과 다른 절대 경로의 `POLICY_BOT_CODEX_HOME`을 요구한다. runtime wrapper는 `codex exec --ignore-user-config`를 강제해 사용자 설정을 읽지 않고 인증·thread만 전용 Codex 홈에서 재사용한다. 시작 전에 Codex sandbox preflight가 작업공간 읽기만 허용하고 작업공간 쓰기와 전용 Codex 홈 읽기를 차단하는지 확인한다. Linux에서는 `/proc/1/environ` 읽기 차단도 확인한다. 실패하면 listener를 열지 않는다.
 

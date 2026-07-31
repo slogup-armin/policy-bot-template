@@ -45,13 +45,32 @@ function createCodexQa({
       service: requiredKeyPart(service, "service"),
       env: requiredKeyPart(env, "env"),
     };
-    const key = sessionKey({ ...scope, conversationId });
+    const normalizedConversationId = requiredKeyPart(conversationId, "conversationId");
+    const key = sessionKey({ ...scope, conversationId: normalizedConversationId });
     const queueKey = scopeKey(scope);
     const previous = queues.get(queueKey) || Promise.resolve();
     // ponytail: scope 전체를 잠근다. 처리량이 필요해지면 immutable checkout별 lock으로 교체한다.
-    const result = previous.then(() => {
-      signal?.throwIfAborted();
-      return askOnce({ key, message, scope, signal });
+    const result = previous.then(async () => {
+      const turnId = await sessions.startTurn(key, {
+        ...scope,
+        conversationId: normalizedConversationId,
+        question: message,
+        createdAt: now().toISOString(),
+      });
+      let completed;
+      try {
+        signal?.throwIfAborted();
+        completed = await askOnce({ key, message, scope, signal });
+      } catch (error) {
+        await sessions.finishTurn(turnId, { completedAt: now().toISOString() });
+        throw error;
+      }
+      await sessions.finishTurn(turnId, {
+        answer: completed.result.answer,
+        completedAt: completed.session.updatedAt,
+        session: completed.session,
+      });
+      return completed.result;
     });
     const tail = result.then(() => {}, () => {}).finally(() => {
       if (queues.get(queueKey) === tail) queues.delete(queueKey);
@@ -86,17 +105,20 @@ function createCodexQa({
     const answer = String(turn.finalResponse || "").trim();
     if (!answer) throw new Error("Codex returned an empty response");
     if (!thread.id) throw new Error("Codex did not return a thread ID");
-    await sessions.set(key, {
+    const session = {
       threadId: thread.id,
       basis,
       updatedAt: now().toISOString(),
-    });
+    };
     return {
-      answer,
-      basis,
-      resumed: canResume && !rotated,
-      rotated,
-      usage: turn.usage || null,
+      session,
+      result: {
+        answer,
+        basis,
+        resumed: canResume && !rotated,
+        rotated,
+        usage: turn.usage || null,
+      },
     };
   }
 

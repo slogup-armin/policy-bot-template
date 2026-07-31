@@ -13,6 +13,7 @@ import {
   codexClientOptions,
   codexEnvironment,
   createCodexQa,
+  sessionKey,
   verifyCodexSandbox,
 } from "../src/codex.mjs";
 import { createPolicyBotRequestHandler, listen } from "../src/server.mjs";
@@ -39,10 +40,11 @@ test("첫 질문을 저장하고 재시작 후 기존 Codex thread를 재개한�
   const root = await temporaryDirectory();
   const filePath = join(root, "sessions.sqlite");
   const firstCodex = fakeCodex();
+  const firstSessions = createSessionStore({ filePath });
   const firstQa = createCodexQa({
     codex: firstCodex,
     repositories: fakeRepositories(root),
-    sessions: createSessionStore({ filePath }),
+    sessions: firstSessions,
     now: () => new Date("2026-07-30T00:00:00.000Z"),
   });
 
@@ -59,10 +61,11 @@ test("첫 질문을 저장하고 재시작 후 기존 Codex thread를 재개한�
   assert.equal((await stat(filePath)).mode & 0o777, 0o600);
 
   const secondCodex = fakeCodex();
+  const secondSessions = createSessionStore({ filePath });
   const secondQa = createCodexQa({
     codex: secondCodex,
     repositories: fakeRepositories(root),
-    sessions: createSessionStore({ filePath }),
+    sessions: secondSessions,
   });
   const second = await secondQa.ask({
     service: SERVICE,
@@ -78,6 +81,33 @@ test("첫 질문을 저장하고 재시작 후 기존 Codex thread를 재개한�
   ]);
   assert.match(secondCodex.calls[1].message, /질문:\n근거는\?/);
   assert.match(secondCodex.calls[1].message, new RegExp(BASIS.policy));
+  const turns = readTurns(filePath, sessionKey({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation-1",
+  }));
+  assert.deepEqual(turns.map(({ status, question, answer, threadId, basis }) => ({
+    status,
+    question,
+    answer,
+    threadId,
+    basis,
+  })), [
+    {
+      status: "succeeded",
+      question: "정책은?",
+      answer: "답변",
+      threadId: "thread-1",
+      basis: BASIS,
+    },
+    {
+      status: "succeeded",
+      question: "근거는?",
+      answer: "답변",
+      threadId: "thread-1",
+      basis: BASIS,
+    },
+  ]);
 });
 
 test("같은 scope의 동시 질문을 직렬화한다", async () => {
@@ -173,10 +203,12 @@ test("사라진 Codex thread는 한 번 새 thread로 교체한다", async () =>
 
 test("Codex 제한 시간을 전용 오류로 반환한다", async () => {
   const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const sessions = createSessionStore({ filePath });
   const qa = createCodexQa({
     codex: fakeCodex({ waitForAbort: true }),
     repositories: fakeRepositories(root),
-    sessions: createSessionStore({ filePath: join(root, "sessions.sqlite") }),
+    sessions,
     timeoutMs: 1,
   });
 
@@ -189,16 +221,35 @@ test("Codex 제한 시간을 전용 오류로 반환한다", async () => {
     }),
     CodexTimeoutError,
   );
+  const turns = readTurns(filePath, sessionKey({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "timeout",
+  }));
+  assert.deepEqual(turns.map(({ status, question, answer, threadId, basis }) => ({
+    status,
+    question,
+    answer,
+    threadId,
+    basis,
+  })), [{
+    status: "failed",
+    question: "질문",
+    answer: null,
+    threadId: null,
+    basis: null,
+  }]);
 });
 
 test("외부 종료 signal은 Codex turn까지 전달한다", async () => {
   const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
   const codex = fakeCodex({ waitForAbort: true });
   const controller = new AbortController();
   const qa = createCodexQa({
     codex,
     repositories: fakeRepositories(root),
-    sessions: createSessionStore({ filePath: join(root, "sessions.sqlite") }),
+    sessions: createSessionStore({ filePath }),
     timeoutMs: 1_000,
   });
 
@@ -212,6 +263,76 @@ test("외부 종료 signal은 Codex turn까지 전달한다", async () => {
   await codex.started;
   controller.abort();
   await assert.rejects(result, (error) => error?.name === "AbortError");
+  assert.equal(readTurns(filePath, sessionKey({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "shutdown",
+  }))[0].status, "failed");
+});
+
+test("질문 저장 실패 시 저장소와 Codex를 실행하지 않는다", async () => {
+  const codex = fakeCodex();
+  let syncCalls = 0;
+  const qa = createCodexQa({
+    codex,
+    repositories: {
+      async sync() {
+        syncCalls += 1;
+        return { basis: BASIS, workingDirectory: "/unused" };
+      },
+    },
+    sessions: {
+      async startTurn() {
+        throw new SessionStoreError("write failed");
+      },
+    },
+  });
+
+  await assert.rejects(qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "storage-failure",
+    message: "질문",
+  }), SessionStoreError);
+  assert.equal(syncCalls, 0);
+  assert.deepEqual(codex.calls, []);
+});
+
+test("답변 저장 실패 시 세션과 turn 갱신을 함께 되돌린다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const store = createSessionStore({ filePath });
+  const key = sessionKey({ service: SERVICE, env: ENV, conversationId: "rollback" });
+  const turnId = await store.startTurn(key, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "rollback",
+    question: "질문",
+    createdAt: "2026-07-30T00:00:00.000Z",
+  });
+  const database = new DatabaseSync(filePath);
+  database.exec(`CREATE TRIGGER fail_turn_success
+    BEFORE UPDATE OF status ON turns WHEN NEW.status = 'succeeded'
+    BEGIN SELECT RAISE(ABORT, 'forced failure'); END;`);
+  database.close();
+
+  await assert.rejects(store.finishTurn(turnId, {
+    answer: "답변",
+    completedAt: "2026-07-30T00:01:00.000Z",
+    session: {
+      threadId: "thread-1",
+      basis: BASIS,
+      updatedAt: "2026-07-30T00:01:00.000Z",
+    },
+  }), SessionStoreError);
+
+  const unchanged = new DatabaseSync(filePath);
+  assert.equal(unchanged.prepare("SELECT count(*) AS count FROM sessions").get().count, 0);
+  assert.deepEqual(
+    { ...unchanged.prepare("SELECT status, answer FROM turns WHERE id = ?").get(turnId) },
+    { status: "pending", answer: null },
+  );
+  unchanged.close();
 });
 
 test("손상된 세션 저장소를 덮어쓰지 않는다", async () => {
@@ -229,14 +350,23 @@ test("잘못된 commit basis가 있는 세션 저장소를 거부한다", async 
   const filePath = join(root, "sessions.sqlite");
   const key = "a".repeat(64);
   const store = createSessionStore({ filePath });
-  await store.set(key, {
-    threadId: "thread-1",
-    basis: BASIS,
-    updatedAt: "2026-07-30T00:00:00.000Z",
+  await store.startTurn(key, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "corrupt",
+    question: "질문",
+    createdAt: "2026-07-30T00:00:00.000Z",
   });
   const database = new DatabaseSync(filePath);
-  database.prepare("UPDATE sessions SET basis_json = ? WHERE session_key = ?")
-    .run(JSON.stringify({ ...BASIS, policy: "b".repeat(41) }), key);
+  database.prepare(`INSERT INTO sessions (
+      session_key, thread_id, basis_json, updated_at
+    ) VALUES (?, ?, ?, ?)`)
+    .run(
+      key,
+      "thread-1",
+      JSON.stringify({ ...BASIS, policy: "b".repeat(41) }),
+      "2026-07-30T00:00:00.000Z",
+    );
   database.close();
 
   await assert.rejects(
@@ -245,11 +375,11 @@ test("잘못된 commit basis가 있는 세션 저장소를 거부한다", async 
   );
 });
 
-test("지원하지 않는 SQLite schema를 자동 변경하지 않는다", async () => {
+test("개발용 SQLite v1 schema를 자동 변경하지 않는다", async () => {
   const root = await temporaryDirectory();
   const filePath = join(root, "sessions.sqlite");
   const database = new DatabaseSync(filePath);
-  database.exec("PRAGMA user_version = 2");
+  database.exec("PRAGMA user_version = 1");
   database.close();
 
   await assert.rejects(
@@ -257,7 +387,7 @@ test("지원하지 않는 SQLite schema를 자동 변경하지 않는다", async
     SessionStoreError,
   );
   const unchanged = new DatabaseSync(filePath);
-  assert.equal(unchanged.prepare("PRAGMA user_version").get().user_version, 2);
+  assert.equal(unchanged.prepare("PRAGMA user_version").get().user_version, 1);
   unchanged.close();
 });
 
@@ -470,6 +600,21 @@ function readOnlyOptions(workingDirectory) {
     webSearchMode: "disabled",
     approvalPolicy: "never",
   };
+}
+
+function readTurns(filePath, key) {
+  const database = new DatabaseSync(filePath);
+  const rows = database.prepare(`SELECT
+      status, question, answer, thread_id, basis_json
+    FROM turns WHERE session_key = ? ORDER BY id`).all(key);
+  database.close();
+  return rows.map((row) => ({
+    status: row.status,
+    question: row.question,
+    answer: row.answer,
+    threadId: row.thread_id,
+    basis: row.basis_json === null ? null : JSON.parse(row.basis_json),
+  }));
 }
 
 async function request(handler, { method, url, body = "" }) {

@@ -152,7 +152,7 @@
 
 ## 5단계: 다계정과 대화 저장
 
-상태: 구현 중. 2026-07-31 세션 매핑 SQLite 전환 완료
+상태: 구현 중. 2026-07-31 세션 매핑과 질문·답변·실행 상태 저장 완료
 
 상세 흐름: [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)
 
@@ -160,15 +160,16 @@
 
 1. 세션 매핑을 신규 SQLite 저장소로 교체 — 완료, `sessions.json` 가져오기 없음
 2. 계정별 `CODEX_HOME`과 신규 대화의 계정 고정
-3. 질문·답변·실행·전달 상태 저장
+3. 질문·답변·실행 상태 저장 — 완료, Teams 전달 상태는 미구현
 4. 계정 로그인·기본 계정 변경과 대화 조회 관리자 웹
 
 SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replica가 동시에 쓰거나 고가용성이 필요해질 때 PostgreSQL로 이전한다. MongoDB와 별도 검색 저장소는 추가하지 않는다.
 
-2026-07-31 1차 검증 결과:
+2026-07-31 2차 검증 결과:
 
-- `npm test`: 전체 33개 통과
-- SQLite 재시작 재개, 파일 권한 `0600`, 물리·논리 손상과 미지원 schema의 fail-closed 확인
+- `npm test`: 전체 35개 통과
+- SQLite 재시작 재개, 성공·timeout·종료 실패 기록, 저장 실패 시 Codex 미호출 확인
+- 파일 권한 `0600`, 물리·논리 손상과 미지원 schema의 fail-closed 확인
 - Docker와 같은 Node 22.23 계열에서 내장 `node:sqlite` CRUD 확인
 
 ## 이번 범위에서 제외
@@ -178,7 +179,7 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 - RAG·vector database
 - Agents SDK·multi-agent handoff
 - 여러 replica와 Redis
-- SQLite 대화 원문 저장은 1~4단계 범위에서 제외하고 5단계로 이관. 현재 Codex SDK thread 기록은 `CODEX_HOME`에 보존된다.
+- SQLite 대화 원문 저장은 1~4단계 범위에서 제외하고 5단계에서 구현. Codex SDK thread 기록도 `CODEX_HOME`에 보존된다.
 - 변경 알림과 예약 동기화
 
 문서량이나 응답 지연이 실제 한계에 도달했을 때만 검색 인덱스나 요약 계층을 추가한다.

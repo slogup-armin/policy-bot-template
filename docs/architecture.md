@@ -55,12 +55,13 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 1. Teams SDK가 요청을 인증하고 앱이 tenant, 사용자·팀 allowlist, 메시지 크기를 검증한다.
 2. DM 또는 bot이 명시적으로 mention된 채널·그룹 질문만 받는다.
 3. 같은 `service/env`의 진행 중 turn이 있으면 뒤에 직렬화한다. Git 갱신부터 Codex 응답 완료까지 checkout을 고정한다.
-4. 모든 clone을 갱신한다. 하나라도 실패하거나 fast-forward가 아니면 질문을 실행하지 않는다.
-5. 각 저장소의 `HEAD`를 읽어 basis를 만든다.
-6. 저장된 basis가 같으면 `resumeThread(threadId)`, 다르면 새 thread를 사용한다.
-7. Codex가 정책과 코드를 읽고 답변과 근거를 작성한다.
-8. 성공한 turn의 thread ID, basis, `updatedAt`을 원자적으로 저장한다.
-9. Teams proactive message로 답변을 보낸다.
+4. 질문을 SQLite에 `pending`으로 저장한다. 실패하면 Git과 Codex를 실행하지 않는다.
+5. 모든 clone을 갱신한다. 하나라도 실패하거나 fast-forward가 아니면 질문을 실행하지 않는다.
+6. 각 저장소의 `HEAD`를 읽어 basis를 만든다.
+7. 저장된 basis가 같으면 `resumeThread(threadId)`, 다르면 새 thread를 사용한다.
+8. Codex가 정책과 코드를 읽고 답변과 근거를 작성한다.
+9. 성공하면 답변·thread ID·basis와 현재 세션을 한 transaction으로 저장한다. 최종 실패면 오류 원문 없이 `failed`로 저장한다.
+10. Teams proactive message로 답변을 보낸다. 전달 성공·실패 상태는 아직 저장하지 않는다.
 
 ## 세션 상태
 
@@ -75,9 +76,9 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 | turn 실행 중 | 같은 scope의 다른 대화 | basis와 checkout 보호를 위해 앞 turn 종료까지 대기 |
 | 저장 손상 | 모든 질문 | 자동 삭제하지 않고 운영 오류 반환 |
 
-Bot의 `sessions.sqlite`에는 `threadId`, policy commit, 저장소별 commit, `updatedAt`만 둔다. 운영 데이터가 없으므로 기존 `sessions.json`을 가져오는 변환 코드는 두지 않는다. Codex SDK는 thread 재개를 위해 질문·답변 기록을 `CODEX_HOME`에 별도로 보존한다. 세션 매핑이 유실되면 새 thread를 시작한다.
+Bot의 `sessions.sqlite`에는 대화의 `service/env/conversationId`, 질문·답변, 실행 상태, 당시 thread ID·basis와 현재 세션 매핑을 둔다. 운영 데이터가 없으므로 기존 `sessions.json`과 개발용 SQLite v1을 변환하지 않는다. Codex SDK도 thread 재개를 위해 질문·답변 기록을 `CODEX_HOME`에 별도로 보존한다. 세션 매핑이 유실되면 새 thread를 시작한다.
 
-다계정, SQLite 대화 원문 저장, 관리자 웹은 다음 개발 범위다. 현재 SQLite는 세션 매핑만 저장한다. 확정된 흐름과 전환 경계는 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
+다계정 고정, Teams 메시지 ID·전달 상태, 관리자 웹은 다음 개발 범위다. 확정된 흐름과 전환 경계는 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
 
 ## 답변 규칙
 
