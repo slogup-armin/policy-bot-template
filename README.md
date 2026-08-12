@@ -1,7 +1,7 @@
 # Policy Bot
 
-작성일: 2026-07-31
-상태: Teams·컨테이너 코드 구현 완료, 운영 검증 전이라 배포 금지
+갱신일: 2026-08-12
+상태: 프로젝트별 Teams 봇·관리자 설정 구현 완료, 운영 검증 전이라 배포 금지
 
 ## 목적
 
@@ -14,6 +14,8 @@
 - Codex SDK thread ID를 대화별로 저장하고 다음 질문에서 재개한다. 프로세스가 계속 살아 있어야 하는 구조로 만들지 않는다.
 - Codex는 clone을 읽기만 한다. 정책 변경, commit, push, 코드 수정은 지원하지 않는다.
 - 저장소 commit이 하나라도 바뀌면 기존 thread를 폐기하고 새 thread를 시작한다.
+- 회사 공통 프로세스 안에서 프로젝트마다 Teams 앱·허용 대상·Git source·읽기 가이드를 분리한다.
+- 운영 설정과 secret은 `DATA_DIR/settings.json`, 대화와 실행 상태는 SQLite에 따로 저장한다.
 - 단일 프로세스와 로컬 SQLite를 사용한다. 여러 replica가 필요할 때만 PostgreSQL로 바꾼다.
 
 ## 현재 구조
@@ -32,6 +34,7 @@ policy-bot/
 │   ├── architecture.md
 │   ├── implementation-plan.md
 │   ├── multi-account-conversation-storage.md
+│   ├── project-settings.md
 │   └── operations.md
 ├── public/
 │   ├── admin.html
@@ -45,6 +48,7 @@ policy-bot/
 │   ├── teams.mjs
 │   ├── codex.mjs
 │   ├── repositories.mjs
+│   ├── settings.mjs
 │   └── sessions.mjs
 ├── test/
 │   ├── admin.test.mjs
@@ -55,43 +59,41 @@ policy-bot/
 └── package.json
 ```
 
-Teams 연결은 `@microsoft/teams.apps` 2.0.14를 사용한다. single-tenant, 사용자·팀 allowlist, DM과 명시적 bot mention, 영속 중복 제거, 처리 중 3건 상한을 적용한다. webhook에는 먼저 typing을 반환하고 답변은 proactive message로 전송한다.
+Teams 연결은 `@microsoft/teams.apps` 2.0.14를 사용한다. 활성 프로젝트마다 별도 Teams 앱 자격 증명과 `/api/messages/<project-id>` endpoint를 만들고 HTTP adapter 하나를 공유한다. 각 봇은 single-tenant, 사용자·팀 allowlist, DM과 명시적 bot mention, 영속 중복 제거, 처리 중 3건 상한을 적용한다. webhook에는 먼저 typing을 반환하고 답변은 proactive message로 전송한다.
 
-## 로컬 실행
+## Teams 실행과 최초 설정
 
-Node.js 22.13 이상과 로그인된 Codex CLI가 필요하다. 아래 REST 실행은 localhost 개발용이다.
+Node.js 22.13 이상과 Bot 전용 Codex CLI 홈이 필요하다.
 
 ```bash
 npm ci
-codex login status
-cp config/projects.example.json config/projects.json
-# config/projects.json의 Git URL과 branch 수정
-npm start
+cp .env.example .env
+# .env의 POLICY_BOT_CODEX_HOME을 개인 Codex 홈과 다른 절대 경로로 수정
+npm run start:teams
 ```
 
-서버는 `127.0.0.1:5050`에만 바인딩된다.
-`PROJECTS_FILE` 기본값은 `config/projects.json`, `DATA_DIR` 기본값은 `data`다.
-실제 프로젝트 설정은 Git에 포함되지 않는다.
+설정이 없으면 Teams listener는 setup mode로 시작하고 `/health`가 `{ "ok": true, "configured": false }`를 반환한다. `http://127.0.0.1:5051/admin`에서 다음 순서로 설정한다.
+
+1. 회사 공통 ngrok domain과 authtoken을 저장한다.
+2. 프로젝트명, Teams Application(client) ID·client secret 값·Tenant ID, 사용자·Team allowlist를 입력한다.
+3. 정책·backend·frontend Git source를 필요한 개수만큼 추가한다.
+4. 각 source의 `Git 확인`을 눌러 tracked 파일·폴더를 다중 선택하고 읽는 조건·메모를 적는다.
+5. 프로젝트를 저장하고 프로세스를 재시작한 뒤 표시된 endpoint를 해당 Teams 앱에 등록한다.
+
+활성 프로젝트는 Teams 자격 증명 세 값, allowlist 하나 이상, 이름이 `policy`이고 역할이 `policy`인 source, 코드 source 하나 이상이 필요하다. 프로젝트 ID, Teams app ID, endpoint와 활성 `service/env` scope는 중복될 수 없다. 변경값은 재시작 후 적용된다.
+
+설정과 secret은 mode `0600`의 `DATA_DIR/settings.json`에 저장되며 관리자 조회 API는 secret을 반환하지 않는다. 기존 `PROJECTS_FILE`과 Teams 환경변수는 설정 파일이 아직 없을 때만 한 번 가져온다. `config/projects.example.json`은 이 이전 경로와 localhost REST 개발용 예시다.
+
+`NGROK_DOMAIN`은 Teams endpoint 표시에 사용한다. `NGROK_AUTHTOKEN`도 저장하지만 현재 앱이 ngrok tunnel을 자동 시작하지는 않는다. ngrok은 외부 프로세스나 별도 컨테이너로 실행해야 한다. 상세 계약은 [프로젝트별 관리자 설정](docs/project-settings.md)을 따른다.
+
+관리자 토큰은 선택 사항이다. 비워두면 허용된 Host의 누구나 프로젝트·계정·대화 원문을 관리할 수 있다. 기본은 loopback만 허용한다. 내부망에 공개할 때는 `POLICY_BOT_ADMIN_HOST=0.0.0.0`, `POLICY_BOT_ADMIN_ALLOWED_HOSTS`, Compose의 `POLICY_BOT_ADMIN_BIND_ADDRESS`를 명시한다. 인증이 필요하면 32바이트 이상 token을 설정한다.
 
 ```bash
-curl http://127.0.0.1:5050/health
-curl -X POST http://127.0.0.1:5050/api/chat \
-  -H 'content-type: application/json' \
-  -d '{"service":"orders","env":"dev","conversationId":"local-test","message":"이 정책의 근거를 알려줘"}'
+openssl rand -hex 32
+# 출력값을 POLICY_BOT_ADMIN_TOKEN에 저장
 ```
 
-`service`, `env`, 저장소 이름은 소문자 영문·숫자와 `._-`만 사용한다.
-첫 질문에서 `data/scopes/<scope-hash>` 아래 정책·코드 저장소를 clone한다.
-이후 질문은 `fetch`와 `pull --ff-only`가 모두 성공한 commit basis로만 답한다.
-계정 목록·대화별 고정 계정·세션 매핑·질문·답변·실행 상태와 Teams event·전달 상태는 SQLite schema v4의 `data/sessions.sqlite`에 저장된다. v3는 `teams_events`를 추가하는 방식으로 v4로 이관하고 v1·v2는 계속 거부한다. 배포 전에 안전하게 백업해야 하며 v4 DB는 v3 바이너리로 rollback할 수 없다. 기존 `sessions.json`은 가져오지 않는다. OpenAI API key는 만들지 않으며 기존 Codex CLI 로그인을 재사용한다.
-
-Teams event는 tenant·conversation·activity ID를 SHA-256한 key로 SQLite에 claim한다. 같은 event는 재시작 후에도 Codex와 turn을 다시 만들지 않는다. 메모리의 10분·1,000건 dedupe는 hot cache일 뿐 영속 claim이 기준이다. 전달 상태 `pending`, `delivered`, `delivery_failed`는 관리자 웹에 표시한다.
-
-Teams API는 exact-once 전송을 보장하지 않는다. 전송 성공 후 상태 저장 전에 중단되면 `pending`이 남으며 자동 재전송하지 않는다. 자동 retry와 수동 resend는 후속 범위다.
-
-Teams 프로세스는 `.env.example`의 Teams 자격 증명, 고정 `service/env`, allowlist, 개인 홈과 다른 절대 경로의 `POLICY_BOT_CODEX_HOME`을 요구한다. `POLICY_BOT_CODEX_ACCOUNT_ID`는 새 `sessions.sqlite`의 최초 기본 계정만 정한다. 이후 기본값은 관리자 웹에서 바꾸고 SQLite에 유지한다. runtime wrapper는 `codex exec --ignore-user-config`와 file credential store를 강제한다. 시작 전에 저장된 기본 계정과 기존 대화에 연결된 실행 가능한 계정의 로그인 상태·sandbox를 검사한다. 실패하면 listener를 열지 않는다.
-
-최초 기본 계정 로그인 bootstrap은 아직 자동화되지 않았다. 최초 한 번 수동으로 준비한다.
+최초 기본 Codex 계정 bootstrap은 아직 수동이다.
 
 ```bash
 codex_root=/absolute/path/to/policy-bot-codex-home
@@ -101,24 +103,30 @@ env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" 
 env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" codex --config 'cli_auth_credentials_store="file"' login status
 ```
 
-최초 기본 계정은 위 수동 절차가 필요하다. 이후 `.env`에 32바이트 이상의 `POLICY_BOT_ADMIN_TOKEN`을 설정하면 `http://127.0.0.1:5051/admin`에서 추가 계정 device login, 기본 계정·배정 상태 변경, 대화 원문 조회를 할 수 있다.
+`POLICY_BOT_CODEX_ACCOUNT_ID`는 새 SQLite의 최초 기본 계정만 정한다. 추가 계정은 관리자 웹의 device login으로 연결한다. 기본 계정 변경은 신규 대화에만 적용되며 기존 대화는 원래 계정과 thread를 유지한다.
 
-```bash
-openssl rand -hex 32
-# 출력값을 .env의 POLICY_BOT_ADMIN_TOKEN에 저장 후 시작
-```
+첫 질문에서 `data/scopes/<scope-hash>` 아래 source를 clone한다. 이후 질문은 모든 `fetch`와 `pull --ff-only`가 성공한 commit basis로만 답한다. 선택 경로는 Codex 탐색 우선순위이지 접근 제한은 아니다. Codex는 해당 프로젝트의 clone 전체를 읽을 수 있다. 선택 경로 또는 지침이 바뀌면 context hash가 바뀌어 새 thread를 시작한다.
 
-관리자 토큰 보유자는 모든 질문·답변 원문, Teams 전달 상태와 계정 제어 권한을 가진다. 토큰은 URL·SQLite·브라우저 저장소에 넣지 않는다. 기본 지정과 배정 재개 전 로그인·sandbox를 다시 검사한다. 계정 ID는 소문자 영문·숫자로 시작하고 `._-`를 포함해 64자까지다. 기존 계정의 같은 ID 재로그인은 다른 ChatGPT 계정으로 바뀌는 위험 때문에 막는다. 다시 연결할 때는 새 ID를 사용한다.
-
-기본 계정 변경은 신규 대화에만 적용된다. 기존 대화는 SQLite에 저장된 계정과 그 계정의 thread를 계속 사용하며, 인증 실패 시 다른 계정으로 자동 전환하지 않는다.
-
-```bash
-cp .env.example .env
-# secret, allowlist, 전용 POLICY_BOT_CODEX_HOME 설정
-npm run start:teams
-```
+계정·대화·질문·답변·실행·Teams 전달 상태는 SQLite schema v4의 `data/sessions.sqlite`에 저장된다. Teams event key에는 프로젝트 ID, tenant, conversation, activity ID가 포함되며 이전 key도 중복 판정에 사용한다. Teams 전송 성공 후 상태 저장 전에 중단되면 `pending`이 남고 자동 재전송하지 않는다.
 
 `SIGTERM`·`SIGINT`를 받으면 health가 503으로 바뀌고 새 질문을 중단한다. 진행 중 Git·Codex·device login 작업을 abort한 뒤 Teams와 관리자 listener를 종료한다.
+
+## localhost REST 개발 실행
+
+```bash
+cp config/projects.example.json config/projects.json
+# Git URL과 branch 수정
+npm start
+```
+
+REST 서버는 `127.0.0.1:5050`에만 바인딩된다. 이 경로는 관리자 `settings.json`이 아니라 `PROJECTS_FILE`을 읽는다.
+
+```bash
+curl http://127.0.0.1:5050/health
+curl -X POST http://127.0.0.1:5050/api/chat \
+  -H 'content-type: application/json' \
+  -d '{"service":"orders","env":"dev","conversationId":"local-test","message":"이 정책의 근거를 알려줘"}'
+```
 
 ## 배포 상태
 
@@ -136,11 +144,12 @@ docker compose config
 npm test
 ```
 
-2026-07-31 기준 52개 테스트가 통과한다.
+2026-08-12 기준 65개 테스트가 통과한다.
 
 ## 문서
 
 - [아키텍처](docs/architecture.md)
+- [프로젝트별 관리자 설정](docs/project-settings.md)
 - [구현 계획](docs/implementation-plan.md)
 - [다계정과 대화 저장 플로우](docs/multi-account-conversation-storage.md)
 - [운영 기준](docs/operations.md)

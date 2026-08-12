@@ -1,7 +1,7 @@
 # Policy Bot 아키텍처
 
-작성일: 2026-07-31
-관련 문서: [README](../README.md), [구현 계획](implementation-plan.md), [운영 기준](operations.md), [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)
+갱신일: 2026-08-12
+관련 문서: [README](../README.md), [프로젝트별 관리자 설정](project-settings.md), [구현 계획](implementation-plan.md), [운영 기준](operations.md), [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)
 
 ## 목적
 
@@ -12,9 +12,12 @@ Teams 사용자의 질문을 승인 정책과 현재 backend·frontend 코드로
 ```mermaid
 flowchart LR
   U["Teams 사용자"] --> T["Teams webhook"]
-  M["관리자"] --> W["loopback 관리자 웹"]
+  M["관리자"] --> W["내부 관리자 웹"]
   W --> S
   W --> L["Codex device login"]
+  W --> X["프로젝트·Teams·Git 설정"]
+  X --> T
+  X --> R
   T --> A["질문 처리기"]
   A --> R["Git 동기화"]
   R --> P["정책 clone"]
@@ -28,12 +31,12 @@ flowchart LR
   A --> T
 ```
 
-- Teams webhook: `@microsoft/teams.apps`가 요청 인증과 `/api/messages` endpoint를 맡는다. 앱은 tenant·allowlist·대화 유형을 추가 검증하고 typing을 먼저 반환한 뒤 답변을 proactive message로 보낸다.
+- Teams webhook: 활성 프로젝트마다 `@microsoft/teams.apps` App과 `/api/messages/<project-id>` endpoint가 있다. App들은 HTTP adapter 하나를 공유한다. 각 앱은 tenant·allowlist·대화 유형을 추가 검증하고 typing을 먼저 반환한 뒤 답변을 proactive message로 보낸다.
 - 질문 처리기: `service/env`, 동시 실행, Git 기준과 thread 생명주기를 결정한다.
 - Git 동기화: 앱 전용 clone을 `fetch`와 `pull --ff-only`로 최신화한다.
 - 세션 저장소: Codex 계정, Teams 대화·event claim·전달 상태, Codex thread, 조회 기준 commit을 연결한다.
 - Codex SDK: 대화에 고정된 계정 홈으로 세 저장소를 같은 읽기 전용 작업공간에서 탐색한다.
-- 관리자 웹: 별도 loopback 포트에서 bearer token 인증 후 계정과 대화를 관리한다. 같은 SQLite를 백엔드 API로만 읽는다.
+- 관리자 웹: 별도 포트에서 프로젝트·네트워크 설정, Git 경로 선택, 계정과 대화를 관리한다. 기본은 loopback이며 내부 Host를 명시적으로 추가할 수 있다. bearer token은 선택 사항이다.
 - Device login: Codex app-server의 `chatgptDeviceCode` RPC를 사용하고 성공 후 로그인·sandbox 검증을 통과한 계정만 `ready`로 바꾼다.
 
 Agents SDK와 Codex MCP server는 첫 버전에 넣지 않는다. 단일 Codex 역할로 충분하다.
@@ -42,16 +45,18 @@ Agents SDK와 Codex MCP server는 첫 버전에 넣지 않는다. 단일 Codex �
 
 ```text
 DATA_DIR/
+├── settings.json
 ├── scopes/
 │   └── <scope-id>/
 │       ├── policy/
 │       └── repositories/
 │           ├── backend/
 │           └── frontend/
+├── codex/
 └── sessions.sqlite
 ```
 
-`scope-id`는 정규화한 `service/env`의 해시다. 사용자 입력을 경로에 직접 넣지 않는다. Git credential, `.env`, Codex 인증 파일은 작업공간에 두지 않는다.
+`settings.json`은 프로젝트 설정과 Teams·ngrok secret을 담고, `sessions.sqlite`는 계정·대화·실행 상태를 담는다. `scope-id`는 정규화한 `service/env`의 해시다. 사용자 입력을 경로에 직접 넣지 않는다. Git credential과 `.env`는 작업공간에 두지 않는다.
 
 Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신 권한을 가지지만 Codex turn은 전용 permission profile에서 workspace root 읽기만 허용한다. root·임시 디렉터리는 거부하고 network, approval, apps, hooks, memories, multi-agent를 끈다.
 
@@ -60,10 +65,10 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 1. Teams SDK가 요청을 인증하고 앱이 tenant, 사용자·팀 allowlist, 메시지 크기를 검증한다.
 2. DM 또는 bot이 명시적으로 mention된 채널·그룹 질문만 받는다.
 3. 같은 `service/env`의 진행 중 turn이 있으면 뒤에 직렬화한다. Git 갱신부터 Codex 응답 완료까지 checkout을 고정한다.
-4. tenant·conversation·activity ID의 SHA-256 event key를 SQLite에 claim한다. 이미 있으면 종료한다. 새 event면 신규 대화를 기본 `ready` 계정에 고정하고 질문·`pending` 전달 상태를 같은 transaction에서 저장한다. 기존 대화는 저장된 계정을 유지한다. 실패하면 Git과 Codex를 실행하지 않는다.
+4. 프로젝트 ID·tenant·conversation·activity ID의 SHA-256 event key를 SQLite에 claim한다. 이전 배포의 project 없는 key도 함께 확인한다. 이미 있으면 종료한다. 새 event면 신규 대화를 기본 `ready` 계정에 고정하고 질문·`pending` 전달 상태를 같은 transaction에서 저장한다. 기존 대화는 저장된 계정을 유지한다. 실패하면 Git과 Codex를 실행하지 않는다.
 5. 모든 clone을 갱신한다. 하나라도 실패하거나 fast-forward가 아니면 질문을 실행하지 않는다.
-6. 각 저장소의 `HEAD`를 읽어 basis를 만든다.
-7. 고정 계정의 `CODEX_HOME`에서 저장된 basis가 같으면 `resumeThread(threadId)`, 다르면 새 thread를 사용한다.
+6. 각 저장소의 `HEAD`와 정규화한 읽기 가이드 context hash로 basis를 만든다. 선택한 경로가 clone 안에 실제로 존재하고 symlink가 아닌지도 확인한다.
+7. 고정 계정의 `CODEX_HOME`에서 저장된 commit·context basis가 같으면 `resumeThread(threadId)`, 다르면 새 thread를 사용한다.
 8. Codex가 정책과 코드를 읽고 답변과 근거를 작성한다.
 9. 성공하면 답변·thread ID·basis와 현재 세션을 한 transaction으로 저장한다. 최종 실패면 오류 원문 없이 `failed`로 저장한다.
 10. Teams proactive message로 답변을 보내고 `delivered` 또는 `delivery_failed`를 저장한다. 전송 성공 후 상태 저장 전 중단되면 `pending`이 남으며 자동 재전송하지 않는다.
@@ -85,14 +90,15 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 
 Bot의 SQLite schema v4에는 계정 ID·상태·기본값, 대화의 `service/env/conversationId`와 고정 계정, 질문·답변, 실행 상태, 당시 thread ID·basis, 현재 세션 매핑, Teams event claim·전달 상태를 둔다. 인증정보와 Teams 원본 event 식별자 묶음은 저장하지 않는다. v3는 `teams_events`만 추가해 v4로 이관하고 v1·v2는 거부한다. Codex SDK도 thread 재개를 위해 질문·답변 기록을 계정별 `CODEX_HOME`에 별도로 보존한다.
 
-관리자 웹은 계정 추가, `ready/draining`, 기본 계정, 대화 목록·원문과 `pending/delivered/delivery_failed` 전달 상태 조회를 제공한다. 기존 ID 재로그인과 계정 삭제는 다음 범위다. 확정된 흐름과 전환 경계는 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
+관리자 웹은 프로젝트 CRUD, Teams·ngrok 설정, Git tracked 경로 선택, 계정 추가, `ready/draining`, 기본 계정, 대화 목록·원문과 `pending/delivered/delivery_failed` 전달 상태 조회를 제공한다. 기존 ID 재로그인과 계정 삭제는 다음 범위다. 프로젝트 계약은 [프로젝트별 관리자 설정](project-settings.md), 계정 전환은 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
 
 ## 답변 규칙
 
 Codex developer instruction은 다음 계약을 고정한다.
 
-- 정책 질문은 승인된 policy clone을 기준으로 한다.
-- 구현 질문은 backend·frontend의 현재 tracked source를 기준으로 한다.
+- 정책 질문은 `policy` 역할 source를 기준으로 한다.
+- 구현 질문은 `backend`·`frontend` 역할 source를 기준으로 한다.
+- 관리자 읽기 가이드의 경로·읽는 조건·메모를 탐색 우선순위로 사용하고 실제 파일을 근거로 확인한다.
 - 정책과 코드가 다르면 어느 한쪽을 맞다고 추정하지 않고 차이를 표시한다.
 - 답변마다 저장소 이름, 상대 경로, commit을 표시한다.
 - 정책 근거에는 문서 version과 section을 가능한 범위에서 포함한다.
@@ -110,12 +116,13 @@ Codex developer instruction은 다음 계약을 고정한다.
 - runtime wrapper는 `codex exec --ignore-user-config`를 강제한다. file credential store와 계정별 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`을 사용하며 사용자 config는 읽지 않는다.
 - clone에는 tracked source만 존재하게 하고 runtime secret을 만들지 않는다.
 - Git 자격 증명은 작업공간 밖의 전용 credential helper로 제공한다.
+- 관리자 Git 확인은 checkout 없는 임시 shallow clone에서 일반 tracked 파일만 열거하고 symlink·submodule을 제외한 뒤 임시 경로를 삭제한다.
 - 로그에는 질문·답변·사용자 이름을 기록하지 않는다.
 - 내부 REST 테스트 endpoint는 localhost에만 바인딩한다.
 - timeout과 질문 크기를 제한하고 프로세스의 Teams 처리 중 요청은 3건까지만 받는다.
 - 메모리의 10분·1,000건 dedupe는 hot cache로만 쓰고 재시작 경계는 SQLite event claim으로 막는다.
 - Bot 전용 `CODEX_HOME` root를 요구하고 개인 Codex 홈을 거부한다. 추가 계정은 root 아래 결정적 하위 경로로 분리한다.
-- 관리자 API는 loopback Host, 32바이트 이상 bearer token, mutation 전용 header와 same-origin을 요구한다. 토큰은 프로세스 환경 외에 저장하지 않는다.
+- 관리자 API는 기본 loopback과 명시한 내부 Host만 받고 mutation 전용 header와 same-origin을 요구한다. bearer token은 선택 사항이며, 설정하면 32바이트 이상이어야 한다. token이 없으면 허용 Host의 모든 사용자가 전체 관리자 권한을 가진다.
 
 read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 수 없는 저장소를 같은 scope에 넣지 않는다.
 
