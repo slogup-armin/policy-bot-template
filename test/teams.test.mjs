@@ -6,11 +6,11 @@ import {
   ERROR_MESSAGE,
   LARGE_MESSAGE,
   botCodexEnvironment,
+  createProjectBots,
   createTeamsShutdown,
   createTeamsMessageHandler,
   registerHealthRoute,
-  requiredEnvironment,
-  startTeamsApp,
+  startTeamsApps,
   teamsEventKey,
   threadRootMessageId,
 } from "../src/teams.mjs";
@@ -218,8 +218,7 @@ test("종료 후 늦게 끝난 Codex 답변을 보내지 않는다", async () =>
   assert.deepEqual(harness.proactive, []);
 });
 
-test("필수 환경과 thread root를 검증한다", () => {
-  assert.throws(() => requiredEnvironment("CLIENT_ID", {}), /CLIENT_ID is required/);
+test("Codex 환경과 thread root를 검증한다", () => {
   assert.throws(() => botCodexEnvironment({ POLICY_BOT_CODEX_HOME: "relative" }), /must be absolute/);
   assert.throws(() => botCodexEnvironment({
     HOME: "/home/me",
@@ -232,6 +231,8 @@ test("필수 환경과 thread root를 검증한다", () => {
   });
   assert.equal(isolated.HOME, "/srv/policy-bot/codex");
   assert.equal(isolated.CODEX_HOME, "/srv/policy-bot/codex");
+  assert.equal(botCodexEnvironment({ HOME: "/home/me" }, "/srv/default-codex").CODEX_HOME,
+    "/srv/default-codex");
 
   assert.equal(threadRootMessageId(activity({ replyToId: "90" })), "90");
   assert.equal(threadRootMessageId(activity()), "100");
@@ -239,6 +240,10 @@ test("필수 환경과 thread root를 검증한다", () => {
   assert.notEqual(
     teamsEventKey(TENANT_ID, "conversation-1", "100"),
     teamsEventKey(TENANT_ID, "conversation-2", "100"),
+  );
+  assert.notEqual(
+    teamsEventKey(TENANT_ID, "conversation-1", "100", "project-a"),
+    teamsEventKey(TENANT_ID, "conversation-1", "100", "project-b"),
   );
   assert.throws(() => createTeamsMessageHandler({
     qa: { ask() {} },
@@ -250,22 +255,82 @@ test("필수 환경과 thread root를 검증한다", () => {
   }), /allowlist is required/);
 });
 
-test("SDK가 삼킨 시작 오류를 호출자에게 반환한다", async () => {
-  const error = new Error("bind failed");
-  const app = {
-    event(name, handler) {
-      assert.equal(name, "error");
-      this.onError = handler;
+test("프로젝트별 Teams 자격증명과 endpoint를 별도 App에 연결한다", async () => {
+  const options = [];
+  const apps = [];
+  const qaCalls = [];
+  const bots = createProjectBots({
+    adapter: { name: "shared" },
+    projects: [teamsProject("orders"), teamsProject("billing", {
+      appId: "33333333-3333-4333-8333-333333333333",
+    }), { ...teamsProject("disabled"), enabled: false }],
+    qa: { async ask(input) { qaCalls.push(input); return { answer: "답" }; } },
+    eventStore: { async finishTeamsEvent() {} },
+    createApp(appOptions) {
+      options.push(appOptions);
+      const app = {
+        on(_name, handler) { this.handler = handler; },
+        async send() {},
+        async reply() {},
+      };
+      apps.push(app);
+      return app;
     },
-    async start() {
-      this.onError({ error });
+  });
+
+  assert.equal(bots.length, 2);
+  assert.deepEqual(options.map(({ clientId, clientSecret, tenantId, messagingEndpoint }) => ({
+    clientId, clientSecret, tenantId, messagingEndpoint,
+  })), [
+    {
+      clientId: "11111111-1111-4111-8111-111111111111",
+      clientSecret: "secret-orders",
+      tenantId: TENANT_ID,
+      messagingEndpoint: "/api/messages/orders",
     },
-  };
-  await assert.rejects(startTeamsApp(app, 3978), error);
+    {
+      clientId: "33333333-3333-4333-8333-333333333333",
+      clientSecret: "secret-billing",
+      tenantId: TENANT_ID,
+      messagingEndpoint: "/api/messages/billing",
+    },
+  ]);
+  assert.equal(options.every(({ httpServerAdapter }) => httpServerAdapter.name === "shared"), true);
+
+  await apps[1].handler({
+    activity: activity({ tenantId: TENANT_ID }),
+    send: async () => {},
+  });
+  await bots[1].handler.waitForIdle();
+  assert.equal(qaCalls[0].service, "billing");
+  assert.equal(qaCalls[0].env, "default");
+  assert.equal(qaCalls[0].eventKey,
+    teamsEventKey(TENANT_ID, "conversation-1", "100", "billing"));
+  assert.equal(qaCalls[0].previousEventKey,
+    teamsEventKey(TENANT_ID, "conversation-1", "100"));
 });
 
-test("draining health와 종료 순서를 보장한다", async () => {
-  const state = { draining: false };
+test("여러 Teams App을 초기화한 뒤 공유 adapter를 한 번 시작한다", async () => {
+  const calls = [];
+  const bots = ["a", "b"].map((name) => ({
+    app: { async initialize() { calls.push(`init-${name}`); } },
+  }));
+  const adapter = { async start(port) { calls.push(`start-${port}`); } };
+  await startTeamsApps({ adapter, bots, port: 3978 });
+  assert.deepEqual(calls, ["init-a", "init-b", "start-3978"]);
+
+  const error = new Error("invalid app");
+  let started = false;
+  await assert.rejects(startTeamsApps({
+    adapter: { async start() { started = true; } },
+    bots: [{ app: { async initialize() { throw error; } } }],
+    port: 3978,
+  }), error);
+  assert.equal(started, false);
+});
+
+test("setup·repair·draining health와 종료 순서를 보장한다", async () => {
+  const state = { configured: false, ready: false, draining: false };
   let healthHandler;
   registerHealthRoute({
     get(path, handler) {
@@ -273,25 +338,58 @@ test("draining health와 종료 순서를 보장한다", async () => {
       healthHandler = handler;
     },
   }, state);
-  assert.deepEqual(healthResponse(healthHandler), { status: 200, body: { ok: true } });
+  assert.deepEqual(healthResponse(healthHandler), {
+    status: 200,
+    body: { ok: true, configured: false },
+  });
+  state.configured = true;
+  assert.deepEqual(healthResponse(healthHandler), {
+    status: 503,
+    body: { ok: false, configured: true },
+  });
+  state.ready = true;
+  assert.deepEqual(healthResponse(healthHandler), {
+    status: 200,
+    body: { ok: true, configured: true },
+  });
 
   const calls = [];
   const shutdown = createTeamsShutdown({
     admin: { async stop() { calls.push("admin"); } },
-    app: { async stop() { calls.push("stop"); } },
-    handler: {
-      stop() { calls.push("abort"); },
-      async waitForIdle() { calls.push("idle"); },
-    },
+    adapter: { async stop() { calls.push("stop"); } },
+    handlers: ["a", "b"].map((name) => ({
+      stop() { calls.push(`abort-${name}`); },
+      async waitForIdle() { calls.push(`idle-${name}`); },
+    })),
     state,
   });
   const first = shutdown();
   const second = shutdown();
   assert.equal(first, second);
-  assert.deepEqual(healthResponse(healthHandler), { status: 503, body: { ok: false } });
+  assert.deepEqual(healthResponse(healthHandler), {
+    status: 503,
+    body: { ok: false, configured: true },
+  });
   await first;
-  assert.deepEqual(calls, ["abort", "stop", "admin", "idle"]);
+  assert.deepEqual(calls, ["abort-a", "abort-b", "stop", "admin", "idle-a", "idle-b"]);
 });
+
+function teamsProject(id, teamsOverrides = {}) {
+  return {
+    id,
+    enabled: true,
+    scope: { service: id, env: "default" },
+    messagingPath: `/api/messages/${id}`,
+    teams: {
+      appId: "11111111-1111-4111-8111-111111111111",
+      password: `secret-${id}`,
+      tenantId: TENANT_ID,
+      allowedUserIds: ["user-aad-1"],
+      allowedTeamIds: [],
+      ...teamsOverrides,
+    },
+  };
+}
 
 function createHarness({
   qa = { ask: async () => ({ answer: "답" }) },

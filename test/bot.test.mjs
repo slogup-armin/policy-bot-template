@@ -173,6 +173,19 @@ test("Teams event claim은 재시작 후 Codex 재실행을 막고 전달 상태
   });
 
   assert.deepEqual(duplicate, { duplicate: true, deliveryStatus: "delivered" });
+  const migratedDuplicate = await createCodexQa({
+    codex,
+    repositories: { async sync() { syncCalls += 1; } },
+    sessions: restartedStore,
+  }).ask({
+    service: "new-project",
+    env: "default",
+    conversationId: "teams-conversation",
+    message: "정책은?",
+    eventKey: "e".repeat(64),
+    previousEventKey: eventKey,
+  });
+  assert.deepEqual(migratedDuplicate, { duplicate: true, deliveryStatus: "delivered" });
   assert.equal(syncCalls, 0);
   assert.deepEqual(codex.calls, []);
   const page = await restartedStore.listConversations();

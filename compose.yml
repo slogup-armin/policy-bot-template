@@ -23,11 +23,11 @@ services:
       TEAMS_PORT: 3978
     ports:
       - "127.0.0.1:${POLICY_BOT_TEAMS_PORT:-3978}:3978"
-      - "127.0.0.1:${POLICY_BOT_ADMIN_PORT:-5051}:5051"
+      - "${POLICY_BOT_ADMIN_BIND_ADDRESS:-127.0.0.1}:${POLICY_BOT_ADMIN_PORT:-5051}:5051"
     volumes:
       - type: bind
-        source: ./config/projects.json
-        target: /app/config/projects.json
+        source: ./config
+        target: /app/config
         read_only: true
         bind:
           create_host_path: false

@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url";
 import { inspect, promisify } from "node:util";
 import { createCodexQa } from "../src/codex.mjs";
 import {
+  ProjectNotFoundError,
   RepositorySyncError,
   createRepositoryManager,
   loadProjects,
@@ -281,6 +282,12 @@ test("설정 중복과 URL credential을 거부한다", async () => {
     }),
   );
   await assert.rejects(loadProjects(protocolPath), /protocol is not allowed/);
+});
+
+test("프로젝트가 없는 초기 설정은 관리자 부팅을 위해 빈 manager를 만든다", async () => {
+  const root = await temporaryDirectory();
+  const repositories = createRepositoryManager({ dataDirectory: root, projects: [] });
+  await assert.rejects(repositories.sync(scope), ProjectNotFoundError);
 });
 
 async function projectFixture({ backendUrl = null } = {}) {

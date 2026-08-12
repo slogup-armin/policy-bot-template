@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -6,6 +6,7 @@ import { normalizeRepository } from "./repositories.mjs";
 
 const SETTINGS_VERSION = 1;
 const PROJECT_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const SCOPE_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const SOURCE_ROLES = new Set(["policy", "backend", "frontend"]);
 const EMPTY_SETTINGS = Object.freeze({
@@ -26,7 +27,7 @@ function createSettingsStore({ filePath }) {
   if (!filePath) throw new TypeError("settings file path is required");
   let writes = Promise.resolve();
 
-  async function initialize() {
+  async function initialize(initialSettings = EMPTY_SETTINGS) {
     return serialize(async () => {
       await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
       try {
@@ -35,8 +36,11 @@ function createSettingsStore({ filePath }) {
         return publicSettings(settings);
       } catch (error) {
         if (error?.code !== "ENOENT") throw storeFailure(error);
-        await writeSettings(filePath, EMPTY_SETTINGS);
-        return publicSettings(EMPTY_SETTINGS);
+        const initial = normalizeSettings(typeof initialSettings === "function"
+          ? await initialSettings()
+          : initialSettings);
+        await writeSettings(filePath, initial);
+        return publicSettings(initial);
       }
     });
   }
@@ -122,9 +126,20 @@ function normalizeSettings(value) {
   const projects = value.projects.map((project) => normalizeProject(project));
   const ids = new Set();
   const appIds = new Set();
+  const messagingPaths = new Set();
+  const scopes = new Set();
   for (const project of projects) {
     if (ids.has(project.id)) throw new SettingsError("INVALID", "project IDs must be unique");
     ids.add(project.id);
+    if (messagingPaths.has(project.messagingPath)) {
+      throw new SettingsError("INVALID", "project messaging paths must be unique");
+    }
+    messagingPaths.add(project.messagingPath);
+    const scope = JSON.stringify([project.scope.service, project.scope.env]);
+    if (project.enabled && scopes.has(scope)) {
+      throw new SettingsError("INVALID", "enabled project scopes must be unique");
+    }
+    if (project.enabled) scopes.add(scope);
     if (project.teams.appId) {
       const appId = project.teams.appId.toLowerCase();
       if (appIds.has(appId)) throw new SettingsError("INVALID", "Teams app IDs must be unique");
@@ -153,6 +168,8 @@ function normalizeProject(value) {
     throw new SettingsError("INVALID", "project enabled must be boolean");
   }
   const teams = normalizeTeams(value.teams);
+  const scope = normalizeScope(value.scope, id);
+  const messagingPath = normalizeMessagingPath(value.messagingPath, id);
   const sources = normalizeSources(value.sources);
   const readingGuide = normalizeReadingGuide(value.readingGuide, sources);
   if (value.enabled) {
@@ -167,7 +184,26 @@ function normalizeProject(value) {
       throw new SettingsError("INVALID", "enabled project requires policy and code sources");
     }
   }
-  return { id, name, enabled: value.enabled, teams, sources, readingGuide };
+  return { id, name, enabled: value.enabled, scope, messagingPath, teams, sources, readingGuide };
+}
+
+function normalizeMessagingPath(value, projectId) {
+  const path = value === undefined ? `/api/messages/${projectId}` : String(value || "").trim();
+  if (path !== "/api/messages" && path !== `/api/messages/${projectId}`) {
+    throw new SettingsError("INVALID", "project messaging path is invalid");
+  }
+  return path;
+}
+
+function normalizeScope(value, projectId) {
+  const scope = value === undefined ? { service: projectId, env: "default" } : value;
+  if (!isObject(scope)) throw new SettingsError("INVALID", "project scope is invalid");
+  const service = String(scope.service || "").trim();
+  const env = String(scope.env || "").trim();
+  if (!SCOPE_ID.test(service) || !SCOPE_ID.test(env)) {
+    throw new SettingsError("INVALID", "project scope must contain lowercase identifiers");
+  }
+  return { service, env };
 }
 
 function normalizeTeams(value) {
@@ -232,14 +268,113 @@ function settingsProjects(value) {
     .map((project) => {
       const policy = project.sources.find(({ name }) => name === "policy");
       return {
-        service: project.id,
-        env: "default",
+        service: project.scope.service,
+        env: project.scope.env,
         policy: { url: policy.url, branch: policy.branch },
         repositories: project.sources
           .filter(({ name }) => name !== "policy")
           .map(({ name, url, branch }) => ({ name, url, branch })),
       };
     });
+}
+
+function settingsFromLegacyProjects(projects, source = {}) {
+  if (!Array.isArray(projects)) throw new TypeError("legacy projects are required");
+  const appId = firstValue(source.TEAMS_APP_ID, source.CLIENT_ID);
+  const password = firstValue(source.TEAMS_PASSWORD, source.CLIENT_SECRET);
+  const tenantId = firstValue(source.TEAMS_TENANT_ID, source.TENANT_ID);
+  const allowedUserIds = commaSeparatedValues(source.TEAMS_ALLOWED_USERS);
+  const allowedTeamIds = commaSeparatedValues(source.TEAMS_ALLOWED_TEAMS);
+  const legacyCredentials = [appId, password, tenantId].some(Boolean)
+    || allowedUserIds.length > 0 || allowedTeamIds.length > 0;
+  if (!projects.length && legacyCredentials) {
+    throw new SettingsError("INVALID", "legacy Teams credentials require a project configuration");
+  }
+  const targetService = firstValue(source.TEAMS_SERVICE);
+  const targetEnv = firstValue(source.TEAMS_ENV);
+  if (projects.length > 1 && legacyCredentials && (!targetService || !targetEnv)) {
+    throw new SettingsError("INVALID", "legacy TEAMS_SERVICE and TEAMS_ENV are required");
+  }
+  const target = projects.length === 1 && (!targetService || !targetEnv)
+    ? projects[0]
+    : projects.find(({ service, env }) => service === targetService && env === targetEnv);
+  if (legacyCredentials && !target) {
+    throw new SettingsError("INVALID", "legacy Teams project was not found");
+  }
+  const usedIds = new Set();
+  const migrated = projects.map((project) => {
+    const id = legacyProjectId(project.service, project.env, usedIds);
+    const selected = project === target;
+    const teams = {
+      appId: selected ? appId : "",
+      password: selected ? password : "",
+      tenantId: selected ? tenantId : "",
+      allowedUserIds: selected ? allowedUserIds : [],
+      allowedTeamIds: selected ? allowedTeamIds : [],
+    };
+    const sources = [
+      { name: "policy", role: "policy", ...project.policy },
+      ...project.repositories.map((repository) => ({
+        ...repository,
+        role: sourceRole(repository.name),
+      })),
+    ];
+    return {
+      id,
+      name: `${project.service} / ${project.env}`,
+      enabled: selected && Boolean(appId && password && tenantId
+        && (allowedUserIds.length || allowedTeamIds.length)),
+      scope: { service: project.service, env: project.env },
+      messagingPath: selected ? "/api/messages" : `/api/messages/${id}`,
+      teams,
+      sources,
+      readingGuide: {
+        instructions: "정책을 먼저 확인하고 코드와 다르면 차이를 명시한다.",
+        entries: sources.map(({ name, role }) => ({
+          source: name,
+          path: ".",
+          readWhen: role === "policy" ? "항상" : "관련 구현 질문",
+          note: role === "policy" ? "승인 정책" : "구현 근거",
+        })),
+      },
+    };
+  });
+  return normalizeSettings({
+    version: SETTINGS_VERSION,
+    network: {
+      ngrokDomain: firstValue(source.NGROK_DOMAIN),
+      ngrokAuthtoken: firstValue(source.NGROK_AUTHTOKEN),
+    },
+    projects: migrated,
+  });
+}
+
+function legacyProjectId(service, env, usedIds) {
+  const raw = `${service}-${env}`;
+  let id = raw.replace(/[._]+/g, "-").replace(/-+/g, "-").slice(0, 63);
+  if (!PROJECT_ID.test(id) || usedIds.has(id)) {
+    const suffix = createHash("sha256").update(JSON.stringify([service, env])).digest("hex").slice(0, 8);
+    id = `${id.replace(/-+$/, "").slice(0, 54)}-${suffix}`;
+  }
+  if (!PROJECT_ID.test(id) || usedIds.has(id)) {
+    throw new SettingsError("INVALID", "legacy project IDs could not be migrated");
+  }
+  usedIds.add(id);
+  return id;
+}
+
+function sourceRole(name) {
+  if (/(?:front|web|ui)/i.test(name)) return "frontend";
+  if (/policy/i.test(name)) return "policy";
+  return "backend";
+}
+
+function firstValue(...values) {
+  return values.map((value) => String(value || "").trim()).find(Boolean) || "";
+}
+
+function commaSeparatedValues(value) {
+  return String(value || "").split(",").map((item) => item.trim()).filter(Boolean);
 }
 
 function mergeNetwork(current, patch) {
@@ -286,7 +421,7 @@ function publicProject(project, network) {
   return {
     ...project,
     teams: { ...teams, passwordConfigured: Boolean(password) },
-    messagingEndpoint: host ? `https://${host}/api/messages/${project.id}` : null,
+    messagingEndpoint: host ? `https://${host}${project.messagingPath}` : null,
     restartRequired: true,
   };
 }
@@ -406,5 +541,6 @@ export {
   SettingsError,
   createSettingsStore,
   normalizeSettings,
+  settingsFromLegacyProjects,
   settingsProjects,
 };

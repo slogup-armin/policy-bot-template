@@ -3,7 +3,12 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createSettingsStore, normalizeSettings, settingsProjects } from "../src/settings.mjs";
+import {
+  createSettingsStore,
+  normalizeSettings,
+  settingsFromLegacyProjects,
+  settingsProjects,
+} from "../src/settings.mjs";
 
 const temporaryDirectories = [];
 const APP_ID = "11111111-1111-4111-8111-111111111111";
@@ -129,6 +134,66 @@ test("활성 설정을 기존 repository runtime 형식으로 변환한다", () 
       branch: "main",
     }],
   }]);
+});
+
+test("기존 정적 프로젝트와 Teams 환경을 첫 설정 파일로 가져온다", async () => {
+  const legacy = [{
+    service: "orders",
+    env: "dev",
+    policy: { url: "https://git.example/policy.git", branch: "main" },
+    repositories: [
+      { name: "backend-api", url: "https://git.example/backend.git", branch: "main" },
+      { name: "frontend-web", url: "https://git.example/frontend.git", branch: "main" },
+    ],
+  }];
+  const migrated = settingsFromLegacyProjects(legacy, {
+    CLIENT_ID: APP_ID,
+    CLIENT_SECRET: "legacy-teams-secret",
+    TENANT_ID,
+    TEAMS_SERVICE: "orders",
+    TEAMS_ENV: "dev",
+    TEAMS_ALLOWED_USERS: "user-1,user-2",
+    NGROK_DOMAIN: "legacy.ngrok.app",
+    NGROK_AUTHTOKEN: "legacy-ngrok-secret",
+  });
+  assert.equal(migrated.projects[0].id, "orders-dev");
+  assert.equal(migrated.projects[0].enabled, true);
+  assert.equal(migrated.projects[0].messagingPath, "/api/messages");
+  assert.deepEqual(migrated.projects[0].scope, { service: "orders", env: "dev" });
+  assert.deepEqual(migrated.projects[0].sources.map(({ name, role }) => ({ name, role })), [
+    { name: "policy", role: "policy" },
+    { name: "backend-api", role: "backend" },
+    { name: "frontend-web", role: "frontend" },
+  ]);
+
+  const root = await temporaryDirectory();
+  const store = createSettingsStore({ filePath: join(root, "settings.json") });
+  await store.initialize(() => migrated);
+  const stored = await store.get({ secrets: true });
+  assert.equal(stored.projects[0].teams.password, "legacy-teams-secret");
+  assert.equal(stored.network.ngrokAuthtoken, "legacy-ngrok-secret");
+  assert.deepEqual(settingsProjects(stored)[0].service, "orders");
+
+  await store.initialize(() => { throw new Error("must not replace existing settings"); });
+  assert.equal((await store.get()).projects[0].id, "orders-dev");
+});
+
+test("여러 기존 프로젝트의 Teams 대상이 불명확하면 가져오기를 거부한다", () => {
+  const legacy = ["one", "two"].map((service) => ({
+    service,
+    env: "dev",
+    policy: { url: `https://git.example/${service}-policy.git`, branch: "main" },
+    repositories: [{
+      name: "backend",
+      url: `https://git.example/${service}-backend.git`,
+      branch: "main",
+    }],
+  }));
+  assert.throws(() => settingsFromLegacyProjects(legacy, {
+    CLIENT_ID: APP_ID,
+    CLIENT_SECRET: "secret",
+    TENANT_ID,
+  }), /TEAMS_SERVICE and TEAMS_ENV/);
 });
 
 test("손상 설정을 자동 덮어쓰지 않는다", async () => {

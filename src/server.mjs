@@ -163,14 +163,15 @@ async function createPolicyBotQa(options = {}) {
 async function createPolicyBotRuntime({
   dataDirectory = resolve(process.env.DATA_DIR || "data"),
   projectsFile = resolve(process.env.PROJECTS_FILE || "config/projects.json"),
+  projects,
   codexEnv,
   defaultAccountId = configuredCodexAccountId(codexEnv),
   loginPreflight = verifyCodexLogin,
   preflightCodex = false,
   sandboxPreflight = verifyCodexSandbox,
 } = {}) {
-  const projects = await loadProjects(projectsFile);
-  const repositories = createRepositoryManager({ dataDirectory, projects });
+  const configuredProjects = projects === undefined ? await loadProjects(projectsFile) : projects;
+  const repositories = createRepositoryManager({ dataDirectory, projects: configuredProjects });
   const clients = createCodexClientPool({ codexEnv });
   const preflightAccount = async (accountId) => {
     const accountEnv = clients.environment(accountId);
@@ -182,14 +183,21 @@ async function createPolicyBotRuntime({
     defaultAccountId,
   });
   await sessions.initialize();
-  if (preflightCodex) {
+  const preflight = async () => {
     await Promise.all((await sessions.listAccounts())
       .filter(({ isBound, isDefault, status }) => (isDefault || isBound)
         && (status === "ready" || status === "draining"))
       .map(({ id }) => preflightAccount(id)));
-  }
+  };
+  if (preflightCodex) await preflight();
   const qa = createCodexQa({ codexForAccount: clients.get, repositories, sessions });
-  return { accountEnvironment: clients.environment, qa, sessions, verifyAccount: preflightAccount };
+  return {
+    accountEnvironment: clients.environment,
+    preflight,
+    qa,
+    sessions,
+    verifyAccount: preflightAccount,
+  };
 }
 
 function listen(server, port) {

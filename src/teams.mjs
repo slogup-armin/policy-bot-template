@@ -1,9 +1,16 @@
 import { App, ExpressAdapter } from "@microsoft/teams.apps";
 import { createHash } from "node:crypto";
-import { isAbsolute, resolve } from "node:path";
+import { access } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startAdminServer } from "./admin.mjs";
+import { loadProjects } from "./repositories.mjs";
 import { MAX_MESSAGE_BYTES, createPolicyBotRuntime, portNumber } from "./server.mjs";
+import {
+  createSettingsStore,
+  settingsFromLegacyProjects,
+  settingsProjects,
+} from "./settings.mjs";
 
 const BUSY_MESSAGE = "현재 처리 중인 질문이 많습니다. 잠시 후 다시 시도해 주세요.";
 const EMPTY_MESSAGE = "질문을 입력해 주세요.";
@@ -16,6 +23,7 @@ function createTeamsMessageHandler({
   tenantId,
   service,
   env,
+  botId = "",
   proactiveSend,
   allowedUserIds = [],
   allowedTeamIds = [],
@@ -61,7 +69,10 @@ function createTeamsMessageHandler({
 
     const time = now();
     pruneRecent(recent, time);
-    const eventKey = teamsEventKey(tenantId, activity.conversation.id, activity.id);
+    const eventKey = teamsEventKey(tenantId, activity.conversation.id, activity.id, botId);
+    const previousEventKey = botId
+      ? teamsEventKey(tenantId, activity.conversation.id, activity.id)
+      : null;
     if (recent.has(eventKey)) return;
 
     if (pending >= maxPending) return send(BUSY_MESSAGE);
@@ -87,6 +98,7 @@ function createTeamsMessageHandler({
       qa,
       eventStore,
       eventKey,
+      previousEventKey,
       service,
       env,
       message,
@@ -119,6 +131,7 @@ async function answerInBackground({
   qa,
   eventStore,
   eventKey,
+  previousEventKey,
   service,
   env,
   message,
@@ -137,6 +150,7 @@ async function answerInBackground({
       message,
       signal,
       eventKey,
+      ...(previousEventKey ? { previousEventKey } : {}),
     });
     if (result?.duplicate || signal.aborted) return;
     answer = String(result?.answer || "").trim();
@@ -171,9 +185,12 @@ async function recordDelivery(eventStore, eventKey, status, now, logError) {
   }
 }
 
-function teamsEventKey(tenantId, conversationId, activityId) {
+function teamsEventKey(tenantId, conversationId, activityId, botId = "") {
+  const values = botId
+    ? ["teams-event", botId, tenantId, conversationId, activityId]
+    : ["teams-event", tenantId, conversationId, activityId];
   return createHash("sha256")
-    .update(JSON.stringify(["teams-event", tenantId, conversationId, activityId]))
+    .update(JSON.stringify(values))
     .digest("hex");
 }
 
@@ -228,49 +245,53 @@ function pruneRecent(recent, time) {
 }
 
 async function main() {
-  const clientId = requiredEnvironment("CLIENT_ID");
-  const clientSecret = requiredEnvironment("CLIENT_SECRET");
-  const tenantId = requiredEnvironment("TENANT_ID");
-  const service = requiredEnvironment("TEAMS_SERVICE");
-  const env = requiredEnvironment("TEAMS_ENV");
-  const allowedUserIds = commaSeparatedIds(process.env.TEAMS_ALLOWED_USERS);
-  const allowedTeamIds = commaSeparatedIds(process.env.TEAMS_ALLOWED_TEAMS);
-  const codexEnv = botCodexEnvironment();
   const dataDirectory = resolve(process.env.DATA_DIR || "data");
-  const runtime = await createPolicyBotRuntime({ codexEnv, dataDirectory, preflightCodex: true });
+  const settingsStore = createSettingsStore({ filePath: join(dataDirectory, "settings.json") });
+  const legacyProjectsFile = resolve(process.env.PROJECTS_FILE || "config/projects.json");
+  await settingsStore.initialize(() => loadInitialSettings(legacyProjectsFile, process.env));
+  const settings = await settingsStore.get({ secrets: true });
+  const projects = settingsProjects(settings);
+  const codexEnv = botCodexEnvironment(process.env, join(dataDirectory, "codex"));
+  const runtime = await createPolicyBotRuntime({ codexEnv, dataDirectory, projects });
   let admin;
-  let app;
+  let adapter;
+  let bots = [];
+  let teamsStarted = false;
   try {
     admin = await startAdminServer({
       accountEnvironment: runtime.accountEnvironment,
       dataDirectory,
       sessions: runtime.sessions,
+      settingsStore,
       verifyAccount: runtime.verifyAccount,
     });
-    const state = { draining: false };
-    const httpAdapter = new ExpressAdapter();
-    registerHealthRoute(httpAdapter, state);
-    app = new App({ clientId, clientSecret, tenantId, httpServerAdapter: httpAdapter });
-    const handler = createTeamsMessageHandler({
+    const configured = projects.length > 0;
+    let codexReady = configured;
+    if (configured) {
+      try {
+        await runtime.preflight();
+      } catch {
+        codexReady = false;
+        console.error("Policy Bot Codex preflight failed; admin repair mode");
+      }
+    }
+    const state = { configured, ready: codexReady, draining: false };
+    adapter = new ExpressAdapter();
+    registerHealthRoute(adapter, state);
+    bots = codexReady ? createProjectBots({
+      adapter,
+      projects: settings.projects,
       qa: runtime.qa,
       eventStore: runtime.sessions,
-      tenantId,
-      service,
-      env,
-      allowedUserIds,
-      allowedTeamIds,
-      proactiveSend: ({ conversationId, conversationType, rootMessageId, text }) => (
-        conversationType === "channel"
-          ? app.reply(conversationId, rootMessageId, text)
-          : app.send(conversationId, text)
-      ),
-    });
-    app.on("message", handler.handle);
+    }) : [];
     const port = portNumber(process.env.TEAMS_PORT || "3978");
-    await startTeamsApp(app, port);
-    console.log(`Policy Bot Teams endpoint listening on port ${port}`);
-    if (admin) console.log(`Policy Bot admin endpoint listening on port ${admin.port}`);
-    const shutdown = createTeamsShutdown({ admin, app, handler, state });
+    await startTeamsApps({ adapter, bots, port });
+    teamsStarted = true;
+    console.log(bots.length
+      ? `Policy Bot ${bots.length} Teams endpoint(s) listening on port ${port}`
+      : `Policy Bot ${configured ? "repair" : "setup"} mode listening on port ${port}`);
+    console.log(`Policy Bot admin endpoint listening on port ${admin.port}`);
+    const shutdown = createTeamsShutdown({ admin, adapter, handlers: bots.map(({ handler }) => handler), state });
     for (const signal of ["SIGTERM", "SIGINT"]) {
       process.once(signal, () => {
         void shutdown().catch(() => {
@@ -280,23 +301,30 @@ async function main() {
       });
     }
   } catch (error) {
-    await Promise.allSettled([app?.stop(), admin?.stop()]);
+    for (const { handler } of bots) handler.stop();
+    await Promise.allSettled([
+      teamsStarted ? adapter?.stop() : null,
+      admin?.stop(),
+      ...bots.map(({ handler }) => handler.waitForIdle()),
+    ]);
     throw error;
   }
 }
 
-function requiredEnvironment(name, source = process.env) {
-  const value = String(source[name] || "").trim();
-  if (!value) throw new TypeError(`${name} is required`);
-  return value;
+async function loadInitialSettings(projectsFile, source = process.env) {
+  let projects = [];
+  try {
+    await access(projectsFile);
+    projects = await loadProjects(projectsFile);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  return settingsFromLegacyProjects(projects, source);
 }
 
-function commaSeparatedIds(value) {
-  return String(value || "").split(",").map((item) => item.trim()).filter(Boolean);
-}
-
-function botCodexEnvironment(source = process.env) {
-  const configured = requiredEnvironment("POLICY_BOT_CODEX_HOME", source);
+function botCodexEnvironment(source = process.env, defaultHome = "") {
+  const configured = String(source.POLICY_BOT_CODEX_HOME || defaultHome).trim();
+  if (!configured) throw new TypeError("POLICY_BOT_CODEX_HOME is required");
   if (!isAbsolute(configured)) throw new TypeError("POLICY_BOT_CODEX_HOME must be absolute");
   const botHome = resolve(configured);
   if (source.HOME && botHome === resolve(source.HOME, ".codex")) {
@@ -305,29 +333,69 @@ function botCodexEnvironment(source = process.env) {
   return { ...source, HOME: botHome, CODEX_HOME: botHome };
 }
 
-async function startTeamsApp(app, port) {
-  let startupError;
-  app.event("error", ({ error }) => { startupError ||= error; });
-  await app.start(port);
-  if (startupError) throw startupError;
+function createProjectBots({
+  adapter,
+  projects,
+  qa,
+  eventStore,
+  createApp = (options) => new App(options),
+}) {
+  if (!adapter || !Array.isArray(projects)) throw new TypeError("Teams projects are required");
+  return projects.filter(({ enabled }) => enabled).map((project) => {
+    const endpoint = project.messagingPath;
+    const app = createApp({
+      clientId: project.teams.appId,
+      clientSecret: project.teams.password,
+      tenantId: project.teams.tenantId,
+      messagingEndpoint: endpoint,
+      httpServerAdapter: adapter,
+    });
+    const handler = createTeamsMessageHandler({
+      qa,
+      eventStore,
+      botId: project.id,
+      tenantId: project.teams.tenantId,
+      service: project.scope.service,
+      env: project.scope.env,
+      allowedUserIds: project.teams.allowedUserIds,
+      allowedTeamIds: project.teams.allowedTeamIds,
+      proactiveSend: ({ conversationId, conversationType, rootMessageId, text }) => (
+        conversationType === "channel"
+          ? app.reply(conversationId, rootMessageId, text)
+          : app.send(conversationId, text)
+      ),
+    });
+    app.on("message", handler.handle);
+    return { app, endpoint, handler, projectId: project.id };
+  });
+}
+
+async function startTeamsApps({ adapter, bots, port }) {
+  if (!adapter?.start || !Array.isArray(bots)) throw new TypeError("Teams apps are required");
+  for (const { app } of bots) await app.initialize();
+  await adapter.start(port);
 }
 
 function registerHealthRoute(adapter, state) {
   adapter.get("/health", (_request, response) => {
-    const ok = !state.draining;
-    response.set("cache-control", "no-store").status(ok ? 200 : 503).json({ ok });
+    const ok = !state.draining && (!state.configured || state.ready);
+    response.set("cache-control", "no-store").status(ok ? 200 : 503).json({
+      ok,
+      configured: Boolean(state.configured),
+    });
   });
 }
 
-function createTeamsShutdown({ admin, app, handler, state }) {
+function createTeamsShutdown({ admin, adapter, handlers, state }) {
+  if (!adapter?.stop || !Array.isArray(handlers)) throw new TypeError("Teams shutdown is invalid");
   let shutdown;
   return () => {
     if (!shutdown) {
       state.draining = true;
-      handler.stop();
+      for (const handler of handlers) handler.stop();
       shutdown = Promise.resolve()
-        .then(() => Promise.all([app.stop(), admin?.stop()]))
-        .then(() => handler.waitForIdle());
+        .then(() => Promise.all([adapter.stop(), admin?.stop()]))
+        .then(() => Promise.all(handlers.map((handler) => handler.waitForIdle())));
     }
     return shutdown;
   };
@@ -346,12 +414,11 @@ export {
   ERROR_MESSAGE,
   LARGE_MESSAGE,
   botCodexEnvironment,
-  commaSeparatedIds,
+  createProjectBots,
   createTeamsShutdown,
   createTeamsMessageHandler,
   registerHealthRoute,
-  requiredEnvironment,
-  startTeamsApp,
+  startTeamsApps,
   teamsEventKey,
   threadRootMessageId,
 };

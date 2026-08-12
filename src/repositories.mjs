@@ -48,7 +48,9 @@ function createRepositoryManager({
   runGitCommand = runGit,
 }) {
   if (!dataDirectory) throw new TypeError("dataDirectory is required");
-  const normalizedProjects = normalizeProjects({ version: 1, projects });
+  const normalizedProjects = Array.isArray(projects) && projects.length === 0
+    ? []
+    : normalizeProjects({ version: 1, projects });
   const projectMap = new Map(
     normalizedProjects.map((project) => [projectKey(project), project]),
   );

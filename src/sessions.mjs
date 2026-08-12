@@ -52,6 +52,11 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
             if (claimed.session_key !== key) throw new TypeError("Teams event key collision");
             return { duplicate: true, deliveryStatus: claimed.delivery_status };
           }
+          if (turn.previousEventKey) {
+            const previous = db.prepare(`SELECT e.delivery_status
+              FROM teams_events e WHERE e.event_key = ?`).get(turn.previousEventKey);
+            if (previous) return { duplicate: true, deliveryStatus: previous.delivery_status };
+          }
         }
         const existing = db.prepare(`SELECT c.service, c.environment,
             c.provider_conversation_id, c.account_id, a.status AS account_status
@@ -645,13 +650,21 @@ function normalizeTurnPage({ limit = 50, beforeTurnId = null } = {}) {
 
 function normalizeNewTurn(value) {
   if (!isObject(value)) throw new TypeError("invalid turn");
+  const eventKey = value.eventKey == null ? null : normalizeEventKey(value.eventKey);
+  const previousEventKey = value.previousEventKey == null
+    ? null
+    : normalizeEventKey(value.previousEventKey);
+  if (previousEventKey && (!eventKey || previousEventKey === eventKey)) {
+    throw new TypeError("invalid previous Teams event key");
+  }
   return {
     service: requiredText(value.service, "service", 64),
     env: requiredText(value.env, "env", 64),
     conversationId: requiredText(value.conversationId, "conversationId"),
     question: requiredText(value.question, "question"),
     createdAt: normalizeTimestamp(value.createdAt),
-    eventKey: value.eventKey == null ? null : normalizeEventKey(value.eventKey),
+    eventKey,
+    previousEventKey,
   };
 }
 
