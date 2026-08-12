@@ -258,6 +258,50 @@ test("basis가 바뀌면 기존 thread를 재개하지 않는다", async () => {
   assert.deepEqual(codex.calls.map(({ type }) => type), ["start", "run"]);
 });
 
+test("읽기 가이드를 prompt에 넣고 가이드 hash가 바뀌면 thread를 교체한다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  let context = "d".repeat(64);
+  const guide = {
+    instructions: "정책을 먼저 읽는다.",
+    entries: [{
+      source: "policy",
+      role: "policy",
+      path: "docs/index.md",
+      workspacePath: "policy/docs/index.md",
+      readWhen: "항상",
+      note: "정책 목차",
+    }],
+  };
+  const repositories = {
+    async sync() {
+      return { workingDirectory: root, basis: { ...BASIS, context }, guide };
+    },
+  };
+  const firstCodex = fakeCodex();
+  await createCodexQa({ codex: firstCodex, repositories, sessions }).ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "guide-conversation",
+    message: "정책 질문",
+  });
+  const firstPrompt = firstCodex.calls.find(({ type }) => type === "run").message;
+  assert.match(firstPrompt, /관리자 탐색 인덱스/);
+  assert.match(firstPrompt, /\[policy\] policy\/docs\/index\.md/);
+  assert.match(firstPrompt, /정책을 먼저 읽는다/);
+
+  context = "e".repeat(64);
+  const secondCodex = fakeCodex();
+  const result = await createCodexQa({ codex: secondCodex, repositories, sessions }).ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "guide-conversation",
+    message: "변경 후 질문",
+  });
+  assert.equal(result.rotated, true);
+  assert.deepEqual(secondCodex.calls.map(({ type }) => type), ["start", "run"]);
+});
+
 test("기본 계정을 바꿔도 기존 대화는 원래 Codex 계정을 재개한다", async () => {
   const root = await temporaryDirectory();
   const filePath = join(root, "sessions.sqlite");

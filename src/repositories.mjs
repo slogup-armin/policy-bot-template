@@ -9,7 +9,7 @@ import {
   rename,
   rm,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -107,9 +107,12 @@ async function syncProject({ dataDirectory, project, runGitCommand }) {
     workingDirectory,
     project.repositories.map(({ name }) => name),
   );
+  const guide = project.context ? projectGuide(project.context) : null;
+  if (guide) await assertGuidePaths(workingDirectory, guide.entries);
 
   return {
     workingDirectory,
+    guide,
     basis: {
       policy: results[0].commit,
       repositories: Object.fromEntries(
@@ -117,8 +120,54 @@ async function syncProject({ dataDirectory, project, runGitCommand }) {
           .map(({ name, commit }) => [name, commit])
           .sort(([left], [right]) => left.localeCompare(right)),
       ),
+      ...(project.context ? { context: contextHash(project.context) } : {}),
     },
   };
+}
+
+function projectGuide(context) {
+  const roles = new Map(context.sources.map(({ name, role }) => [name, role]));
+  return {
+    instructions: context.readingGuide.instructions,
+    entries: context.readingGuide.entries.map((entry) => {
+      const prefix = entry.source === "policy"
+        ? "policy"
+        : `repositories/${entry.source}`;
+      return {
+        ...entry,
+        role: roles.get(entry.source),
+        workspacePath: entry.path === "." ? prefix : `${prefix}/${entry.path}`,
+      };
+    }),
+  };
+}
+
+async function assertGuidePaths(workingDirectory, entries) {
+  const roots = new Map();
+  for (const entry of entries) {
+    try {
+      const sourceRoot = entry.source === "policy"
+        ? join(workingDirectory, "policy")
+        : join(workingDirectory, "repositories", entry.source);
+      const root = roots.get(entry.source) || await realpath(sourceRoot);
+      roots.set(entry.source, root);
+      const target = entry.path === "."
+        ? sourceRoot
+        : join(sourceRoot, ...entry.path.split("/"));
+      const stats = await lstat(target);
+      const resolved = await realpath(target);
+      if (!stats.isSymbolicLink() && (resolved === root || resolved.startsWith(`${root}${sep}`))) {
+        continue;
+      }
+    } catch {
+      // 아래의 안전한 오류 분류로 통일한다.
+    }
+    throw repositoryFailure("READING_PATH_INVALID");
+  }
+}
+
+function contextHash(context) {
+  return createHash("sha256").update(JSON.stringify(context)).digest("hex");
 }
 
 async function syncRepository(definition, runGitCommand) {
@@ -413,8 +462,66 @@ function normalizeProjects(value) {
       env,
       policy: normalizeRepository(project.policy, `projects[${index}].policy`, "policy"),
       repositories,
+      ...(project.context === undefined
+        ? {}
+        : { context: normalizeProjectContext(project.context, repositoryNames, `projects[${index}]`) }),
     };
   });
+}
+
+function normalizeProjectContext(value, repositoryNames, label) {
+  if (!isObject(value) || !Array.isArray(value.sources) || !isObject(value.readingGuide)
+    || !Array.isArray(value.readingGuide.entries)) {
+    throw new TypeError(`${label}.context is invalid`);
+  }
+  const expected = new Set(["policy", ...repositoryNames]);
+  const sources = value.sources.map((source, index) => {
+    if (!isObject(source)) throw new TypeError(`${label}.context.sources[${index}] is invalid`);
+    const name = identifier(source.name, `${label}.context.sources[${index}].name`);
+    const role = String(source.role || "");
+    if (!expected.delete(name) || !["policy", "backend", "frontend"].includes(role)
+      || (name === "policy" && role !== "policy")) {
+      throw new TypeError(`${label}.context.sources[${index}] is invalid`);
+    }
+    return { name, role };
+  }).sort(({ name: left }, { name: right }) => left.localeCompare(right));
+  if (expected.size) throw new TypeError(`${label}.context sources must match repositories`);
+  const names = new Set(sources.map(({ name }) => name));
+  const readingGuide = {
+    instructions: contextText(value.readingGuide.instructions, 8 * 1024),
+    entries: value.readingGuide.entries.map((entry, index) => {
+      if (!isObject(entry) || !names.has(entry.source)) {
+        throw new TypeError(`${label}.context.readingGuide.entries[${index}] is invalid`);
+      }
+      return {
+        source: entry.source,
+        path: contextPath(entry.path, `${label}.context.readingGuide.entries[${index}].path`),
+        readWhen: contextText(entry.readWhen, 500),
+        note: contextText(entry.note, 1_000),
+      };
+    }),
+  };
+  return { sources, readingGuide };
+}
+
+function contextPath(value, label) {
+  const path = String(value || "").trim();
+  const parts = path.split("/");
+  if (!path || path.length > 1_024 || path.startsWith("/") || path.includes("\\")
+    || path.includes("//") || /[\u0000-\u001f\u007f]/.test(path)
+    || parts.some((part) => !part || part === ".." || part === ".git")
+    || (path !== "." && parts.includes("."))) {
+    throw new TypeError(`${label} is invalid`);
+  }
+  return path;
+}
+
+function contextText(value, maxLength) {
+  const text = String(value || "").trim();
+  if (Buffer.byteLength(text, "utf8") > maxLength || text.includes("\0")) {
+    throw new TypeError("project context text is invalid");
+  }
+  return text;
 }
 
 function normalizeRepository(value, label, fixedName = null) {

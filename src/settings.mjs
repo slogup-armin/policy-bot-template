@@ -274,6 +274,10 @@ function settingsProjects(value) {
         repositories: project.sources
           .filter(({ name }) => name !== "policy")
           .map(({ name, url, branch }) => ({ name, url, branch })),
+        context: {
+          sources: project.sources.map(({ name, role }) => ({ name, role })),
+          readingGuide: project.readingGuide,
+        },
       };
     });
 }

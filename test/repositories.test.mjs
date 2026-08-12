@@ -290,7 +290,61 @@ test("프로젝트가 없는 초기 설정은 관리자 부팅을 위해 빈 man
   await assert.rejects(repositories.sync(scope), ProjectNotFoundError);
 });
 
-async function projectFixture({ backendUrl = null } = {}) {
+test("선택 경로를 검증하고 구조화된 읽기 가이드와 hash를 만든다", async () => {
+  const context = {
+    sources: [
+      { name: "policy", role: "policy" },
+      { name: "backend", role: "backend" },
+      { name: "frontend", role: "frontend" },
+    ],
+    readingGuide: {
+      instructions: "정책 우선",
+      entries: [
+        { source: "policy", path: "tracked.txt", readWhen: "항상", note: "정책" },
+        { source: "backend", path: ".", readWhen: "구현 질문", note: "백엔드" },
+      ],
+    },
+  };
+  const fixture = await projectFixture({ context });
+  const synced = await fixture.repositories.sync(scope);
+  assert.match(synced.basis.context, /^[a-f0-9]{64}$/);
+  assert.deepEqual(synced.guide, {
+    instructions: "정책 우선",
+    entries: [
+      {
+        source: "policy",
+        role: "policy",
+        path: "tracked.txt",
+        workspacePath: "policy/tracked.txt",
+        readWhen: "항상",
+        note: "정책",
+      },
+      {
+        source: "backend",
+        role: "backend",
+        path: ".",
+        workspacePath: "repositories/backend",
+        readWhen: "구현 질문",
+        note: "백엔드",
+      },
+    ],
+  });
+
+  const invalid = await projectFixture({
+    context: {
+      ...context,
+      readingGuide: {
+        instructions: "",
+        entries: [{ source: "policy", path: "missing.md", readWhen: "", note: "" }],
+      },
+    },
+  });
+  await assert.rejects(invalid.repositories.sync(scope), (error) => (
+    error instanceof RepositorySyncError && error.code === "READING_PATH_INVALID"
+  ));
+});
+
+async function projectFixture({ backendUrl = null, context } = {}) {
   const root = await temporaryDirectory();
   const policy = await gitRepository(root, "policy");
   const backend = backendUrl ? null : await gitRepository(root, "backend");
@@ -302,6 +356,7 @@ async function projectFixture({ backendUrl = null } = {}) {
       version: 1,
       projects: [{
         ...scope,
+        ...(context ? { context } : {}),
         policy: { url: policy.url, branch: "main" },
         repositories: [
           { name: "backend", url: backendUrl || backend.url, branch: "main" },

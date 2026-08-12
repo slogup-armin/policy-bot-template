@@ -697,7 +697,15 @@ function normalizeBasis(value) {
     })
     .sort(([left], [right]) => left.localeCompare(right));
   if (repositories.length === 0) throw new TypeError("invalid session basis");
-  return { policy: value.policy, repositories: Object.fromEntries(repositories) };
+  const context = value.context === undefined ? null : String(value.context || "");
+  if (context !== null && !/^[a-f0-9]{64}$/.test(context)) {
+    throw new TypeError("invalid session basis");
+  }
+  return {
+    policy: value.policy,
+    repositories: Object.fromEntries(repositories),
+    ...(context ? { context } : {}),
+  };
 }
 
 function requiredText(value, name, maxLength = Infinity) {

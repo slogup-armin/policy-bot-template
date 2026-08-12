@@ -133,6 +133,16 @@ test("활성 설정을 기존 repository runtime 형식으로 변환한다", () 
       url: "https://git.example/backend.git",
       branch: "main",
     }],
+    context: {
+      sources: [
+        { name: "policy", role: "policy" },
+        { name: "backend-api", role: "backend" },
+      ],
+      readingGuide: {
+        instructions: "정책을 먼저 읽는다.",
+        entries: [{ source: "policy", path: "docs", readWhen: "항상", note: "정책" }],
+      },
+    },
   }]);
 });
 

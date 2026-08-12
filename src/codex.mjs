@@ -12,7 +12,8 @@ const CODEX_EXECUTABLE = fileURLToPath(new URL("../bin/policy-bot-codex", import
 const PERMISSION_PROFILE = "policy_bot_readonly";
 
 const DEVELOPER_INSTRUCTIONS = `현재 작업공간의 승인 정책과 tracked source만 근거로 질문에 답하라.
-- 정책 질문은 policy 저장소, 구현 질문은 backend·frontend 저장소를 확인한다.
+- 관리자 탐색 인덱스가 있으면 역할·경로·읽는 조건에 따라 우선 확인한다.
+- 정책 질문은 policy 역할 source, 구현 질문은 backend·frontend 역할 source를 확인한다.
 - 정책과 코드가 다르면 차이를 명시한다.
 - 근거 저장소, 상대 경로, 확인 가능한 version 또는 section을 표시한다.
 - 근거가 없으면 "확인할 수 없음"이라고 답한다.
@@ -97,7 +98,7 @@ function createCodexQa({
   }
 
   async function askOnce({ codexClient, key, message, scope, signal }) {
-    const { basis, workingDirectory } = await repositories.sync(scope, { signal });
+    const { basis, guide, workingDirectory } = await repositories.sync(scope, { signal });
     const existing = await sessions.get(key);
     const canResume = Boolean(existing) && sameBasis(existing.basis, basis);
     const options = {
@@ -112,12 +113,12 @@ function createCodexQa({
     let rotated = Boolean(existing) && !canResume;
     let turn;
     try {
-      turn = await runTurn(thread, prompt(message, basis), timeoutMs, signal);
+      turn = await runTurn(thread, prompt(message, basis, guide), timeoutMs, signal);
     } catch (error) {
       if (!canResume || !missingThreadError(error)) throw error;
       thread = codexClient.startThread(options);
       rotated = true;
-      turn = await runTurn(thread, prompt(message, basis), timeoutMs, signal);
+      turn = await runTurn(thread, prompt(message, basis, guide), timeoutMs, signal);
     }
     const answer = String(turn.finalResponse || "").trim();
     if (!answer) throw new Error("Codex returned an empty response");
@@ -163,13 +164,25 @@ function missingThreadError(error) {
     .test(String(error?.message || ""));
 }
 
-function prompt(message, basis) {
+function prompt(message, basis, guide) {
   const repositories = Object.entries(basis.repositories)
     .map(([name, commit]) => `- repositories/${name}: ${commit}`);
+  const index = guide ? [
+    "",
+    "관리자 탐색 인덱스:",
+    `- 공통 지침: ${guide.instructions || "없음"}`,
+    ...guide.entries.flatMap((entry) => [
+      `- [${entry.role}] ${entry.workspacePath}`,
+      `  - 읽는 조건: ${entry.readWhen || "관련 질문"}`,
+      `  - 메모: ${entry.note || "없음"}`,
+    ]),
+    "- 이 인덱스는 탐색 우선순위이며, 답변 근거는 실제 파일 내용으로 확인한다.",
+  ] : [];
   return [
     "자료 기준 commit:",
     `- policy: ${basis.policy}`,
     ...repositories,
+    ...index,
     "",
     "질문:",
     String(message || ""),
