@@ -31,7 +31,7 @@ flowchart LR
   A --> T
 ```
 
-- Teams webhook: 활성 프로젝트마다 `@microsoft/teams.apps` App과 `/api/messages/<project-id>` endpoint가 있다. App들은 HTTP adapter 하나를 공유한다. 각 앱은 tenant·allowlist·대화 유형을 추가 검증하고 typing을 먼저 반환한 뒤 답변을 proactive message로 보낸다.
+- Teams webhook: 활성 프로젝트마다 `@microsoft/teams.apps` App과 `/api/messages/<project-name>` endpoint가 있다. App들은 회사 공통 ngrok tunnel과 HTTP adapter 하나를 공유한다. 각 앱은 tenant·allowlist·대화 유형을 추가 검증하고 typing을 먼저 반환한 뒤 답변을 proactive message로 보낸다.
 - 질문 처리기: `service/env`, 동시 실행, Git 기준과 thread 생명주기를 결정한다.
 - Git 동기화: 앱 전용 clone을 `fetch`와 `pull --ff-only`로 최신화한다.
 - 세션 저장소: Codex 계정, Teams 대화·event claim·전달 상태, Codex thread, 조회 기준 commit을 연결한다.
@@ -65,7 +65,7 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 1. Teams SDK가 요청을 인증하고 앱이 tenant, 사용자·팀 allowlist, 메시지 크기를 검증한다.
 2. DM 또는 bot이 명시적으로 mention된 채널·그룹 질문만 받는다.
 3. 같은 `service/env`의 진행 중 turn이 있으면 뒤에 직렬화한다. Git 갱신부터 Codex 응답 완료까지 checkout을 고정한다.
-4. 프로젝트 ID·tenant·conversation·activity ID의 SHA-256 event key를 SQLite에 claim한다. 이전 배포의 project 없는 key도 함께 확인한다. 이미 있으면 종료한다. 새 event면 신규 대화를 기본 `ready` 계정에 고정하고 질문·`pending` 전달 상태를 같은 transaction에서 저장한다. 기존 대화는 저장된 계정을 유지한다. 실패하면 Git과 Codex를 실행하지 않는다.
+4. 프로젝트명·tenant·conversation·activity ID의 SHA-256 event key를 SQLite에 claim한다. 이전 배포의 project 없는 key도 함께 확인한다. 이미 있으면 종료한다. 새 event면 신규 대화를 기본 `ready` 계정에 고정하고 질문·`pending` 전달 상태를 같은 transaction에서 저장한다. 기존 대화는 저장된 계정을 유지한다. 실패하면 Git과 Codex를 실행하지 않는다.
 5. 모든 clone을 갱신한다. 하나라도 실패하거나 fast-forward가 아니면 질문을 실행하지 않는다.
 6. 각 저장소의 `HEAD`와 정규화한 읽기 가이드 context hash로 basis를 만든다. 선택한 경로가 clone 안에 실제로 존재하고 symlink가 아닌지도 확인한다.
 7. 고정 계정의 `CODEX_HOME`에서 저장된 commit·context basis가 같으면 `resumeThread(threadId)`, 다르면 새 thread를 사용한다.

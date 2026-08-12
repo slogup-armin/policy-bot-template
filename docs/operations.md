@@ -68,7 +68,7 @@ openssl rand -hex 32
 ## 시작 절차
 
 1. `settings.json`을 읽는다. 파일이 없을 때만 기존 프로젝트 파일과 환경변수를 가져온다.
-2. 프로젝트 ID·Teams app ID·endpoint·활성 scope 중복과 필수 Teams·Git·allowlist 값을 검증한다.
+2. URL-safe 프로젝트명·Teams app ID·endpoint·활성 scope 중복과 필수 Teams·Git·allowlist 값을 검증한다.
 3. 데이터 디렉터리와 세션 파일을 열어 기본 계정과 기존 계정 고정을 읽는다.
 4. 관리자 listener를 항상 시작한다.
 5. 활성 프로젝트가 있으면 저장된 기본 계정과 기존 대화에 연결된 실행 가능한 계정의 로그인·sandbox를 검증한다.

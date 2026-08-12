@@ -68,6 +68,13 @@ test("빈 secret 수정은 보존하고 null은 비활성 프로젝트에서 삭
 });
 
 test("활성 프로젝트의 Teams·allowlist·정책 및 코드 source를 검증한다", () => {
+  assert.equal(normalizeSettings(settings([
+    project({ name: "기존 표시 이름" }),
+  ])).projects[0].name, "orders-dev");
+  assert.throws(
+    () => normalizeSettings(settings([project({ id: "주문" })])),
+    /project name must use lowercase/,
+  );
   assert.throws(
     () => normalizeSettings(settings([project({ teams: { ...project().teams, password: "" } })])),
     /Teams credentials/,
@@ -107,7 +114,7 @@ test("Git credential과 위험 경로 및 중복 Teams app을 거부한다", () 
     /safe repository-relative path/,
   );
   assert.throws(
-    () => normalizeSettings(settings([project(), project({ id: "other", name: "다른 프로젝트" })])),
+    () => normalizeSettings(settings([project(), project({ id: "other", name: "other" })])),
     /Teams app IDs must be unique/,
   );
 });
@@ -117,7 +124,7 @@ test("활성 설정을 기존 repository runtime 형식으로 변환한다", () 
     project(),
     project({
       id: "draft",
-      name: "초안",
+      name: "draft",
       enabled: false,
       teams: blankTeams(),
       sources: [],
@@ -226,7 +233,7 @@ function settings(projects) {
 function project(overrides = {}) {
   const value = {
     id: "orders-dev",
-    name: "주문 개발",
+    name: "orders-dev",
     enabled: true,
     teams: {
       appId: APP_ID,

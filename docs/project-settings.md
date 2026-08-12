@@ -38,17 +38,16 @@
 
 | 필드 | 용도 | 현재 동작 |
 | --- | --- | --- |
-| ngrok domain | 프로젝트별 Teams messaging endpoint 계산 | `https://<domain>/api/messages/<project-id>` 표시 |
+| ngrok domain | 모든 프로젝트가 공유하는 Teams ingress | `https://<domain>/api/messages/<project-name>` 표시 |
 | ngrok authtoken | 향후 tunnel 실행 또는 외부 운영에 사용할 secret | 암호화되지 않은 설정 파일에 저장, 조회 시 마스킹 |
 
-현재 Policy Bot은 ngrok 프로세스를 시작하거나 설정하지 않는다. 외부 ngrok CLI·서비스·sidecar가 Teams port로 tunnel을 열어야 한다. domain은 scheme과 path 없이 입력한다.
+ngrok domain·authtoken·tunnel은 회사 공통 하나다. 각 Teams 앱은 같은 domain의 서로 다른 프로젝트명 path를 사용한다. 현재 Policy Bot은 ngrok 프로세스를 시작하거나 설정하지 않는다. 외부 ngrok CLI·서비스·sidecar가 Teams port로 tunnel을 열어야 한다. domain은 scheme과 path 없이 입력한다.
 
 ## 프로젝트 필드
 
 | 구역 | 필드 | 규칙 |
 | --- | --- | --- |
-| 기본 | 프로젝트 ID | 소문자 slug, endpoint와 기본 `service`에 사용 |
-| 기본 | 프로젝트명 | 관리자 표시명 |
+| 기본 | 프로젝트명 | 소문자 영문·숫자·하이픈, endpoint와 기본 `service`에 사용 |
 | Teams | Application(client) ID | Entra 애플리케이션 UUID |
 | Teams | Client secret 값 | secret ID가 아닌 생성 시 표시된 값 |
 | Teams | Tenant ID | single tenant UUID |
@@ -60,7 +59,7 @@
 | 읽기 가이드 | source·경로 | Codex가 먼저 볼 tracked 파일 또는 폴더 |
 | 읽기 가이드 | 읽는 조건·메모 | 질문 유형과 문서 의미 |
 
-활성 프로젝트에는 `policy` 역할의 `policy` source와 코드 source가 하나 이상 있어야 한다. backend와 frontend는 각각 여러 개 둘 수 있다. 프로젝트별 Teams app ID, endpoint, 활성 scope는 중복될 수 없다.
+프로젝트명은 그대로 `/api/messages/<프로젝트명>` path가 되며 생성 후에는 바꿀 수 없다. 기존 별도 표시명은 읽을 때 URL-safe 프로젝트명으로 통합된다. 활성 프로젝트에는 `policy` 역할의 `policy` source와 코드 source가 하나 이상 있어야 한다. backend와 frontend는 각각 여러 개 둘 수 있다. 프로젝트명, Teams app ID, endpoint, 활성 scope는 중복될 수 없다.
 
 ## Git 확인과 경로 선택
 
@@ -83,11 +82,11 @@
 활성 프로젝트마다 Teams SDK `App` 하나를 만들고 다음 값을 명시한다.
 
 - 프로젝트의 App ID, client secret, Tenant ID
-- 프로젝트 전용 `/api/messages/<project-id>`
+- 프로젝트명으로 만든 `/api/messages/<project-name>`
 - 프로젝트의 사용자·Team allowlist
 - 프로젝트의 `service/env` scope
 
-모든 App은 HTTP adapter와 port 하나를 공유한다. 같은 Teams activity가 다른 프로젝트 endpoint로 들어와도 event key에 프로젝트 ID가 포함되어 서로 충돌하지 않는다.
+모든 App은 회사 공통 ngrok tunnel, HTTP adapter와 port 하나를 공유한다. 같은 Teams activity가 다른 프로젝트 endpoint로 들어와도 event key에 프로젝트명이 포함되어 서로 충돌하지 않는다.
 
 설정된 프로젝트가 없으면 setup mode와 health 200으로 관리자 설정을 기다린다. 프로젝트가 있지만 Codex preflight가 실패하면 repair mode와 health 503으로 Teams 봇을 열지 않는다.
 

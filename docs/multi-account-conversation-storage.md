@@ -59,7 +59,7 @@ flowchart TD
   L --> H["계정별 CODEX_HOME 생성 후 ready 등록"]
 ```
 
-프로젝트 ID·tenant·conversation·activity ID를 SHA-256한 event key를 질문과 같은 transaction에서 claim한다. 배포 전 생성된 project 없는 key도 함께 조회한다. SQLite에 저장하지 못하면 Codex를 실행하지 않는다. 이미 claim된 event는 재시작 후에도 Codex와 turn을 다시 만들지 않는다. 메모리의 10분·1,000건 dedupe는 hot cache다.
+프로젝트명·tenant·conversation·activity ID를 SHA-256한 event key를 질문과 같은 transaction에서 claim한다. 배포 전 생성된 project 없는 key도 함께 조회한다. SQLite에 저장하지 못하면 Codex를 실행하지 않는다. 이미 claim된 event는 재시작 후에도 Codex와 turn을 다시 만들지 않는다. 메모리의 10분·1,000건 dedupe는 hot cache다.
 
 Codex 실행 후 Teams 전송 결과는 `delivered` 또는 `delivery_failed`로 저장한다. Teams API는 exact-once를 보장하지 않는다. 전송 성공 후 상태 저장 전에 중단되면 `pending`이 남고 자동 재전송하지 않는다. 자동 retry와 관리자 수동 resend는 후속 범위다.
 

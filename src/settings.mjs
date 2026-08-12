@@ -129,7 +129,7 @@ function normalizeSettings(value) {
   const messagingPaths = new Set();
   const scopes = new Set();
   for (const project of projects) {
-    if (ids.has(project.id)) throw new SettingsError("INVALID", "project IDs must be unique");
+    if (ids.has(project.id)) throw new SettingsError("INVALID", "project names must be unique");
     ids.add(project.id);
     if (messagingPaths.has(project.messagingPath)) {
       throw new SettingsError("INVALID", "project messaging paths must be unique");
@@ -161,9 +161,13 @@ function normalizeProject(value) {
   if (!isObject(value)) throw new SettingsError("INVALID", "project is invalid");
   const id = String(value.id || "").trim();
   if (!PROJECT_ID.test(id)) {
-    throw new SettingsError("INVALID", "project ID must be a lowercase slug");
+    throw new SettingsError(
+      "INVALID",
+      "project name must use lowercase letters, numbers, and hyphens",
+    );
   }
-  const name = requiredText(value.name, "project name", 120);
+  // 기존 display name은 읽을 때 URL-safe project name으로 자동 통합한다.
+  const name = id;
   if (typeof value.enabled !== "boolean") {
     throw new SettingsError("INVALID", "project enabled must be boolean");
   }
@@ -325,7 +329,7 @@ function settingsFromLegacyProjects(projects, source = {}) {
     ];
     return {
       id,
-      name: `${project.service} / ${project.env}`,
+      name: id,
       enabled: selected && Boolean(appId && password && tenantId
         && (allowedUserIds.length || allowedTeamIds.length)),
       scope: { service: project.service, env: project.env },

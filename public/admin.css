@@ -129,8 +129,11 @@ label { display: block; margin-bottom: 0.45rem; font-size: 0.85rem; font-weight:
   padding-bottom: 1.25rem;
   border-bottom: 1px solid var(--line);
 }
+.network-note { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 0.86rem; }
 
 .field-state { color: var(--muted); font-weight: 500; }
+.field-hint, .endpoint-preview { display: block; margin-top: 0.4rem; color: var(--muted); font-size: 0.8rem; overflow-wrap: anywhere; }
+.endpoint-preview { color: var(--accent); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .project-grid { display: grid; gap: 0.8rem; margin-top: 1.25rem; }
 .project-card { padding: 1rem; border: 1px solid var(--line); border-radius: 1rem; background: #fbfcfb; }
 .project-card header { display: flex; align-items: start; justify-content: space-between; gap: 1rem; }

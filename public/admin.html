@@ -58,6 +58,7 @@
         </div>
 
         <form id="network-form" class="network-form">
+          <p class="network-note">모든 프로젝트가 이 ngrok 하나를 공유하고 프로젝트명으로 URL path가 자동 생성됩니다.</p>
           <div>
             <label for="ngrok-domain">ngrok 도메인</label>
             <input id="ngrok-domain" name="ngrokDomain" placeholder="bot.example.ngrok.app">
@@ -167,13 +168,11 @@
       <fieldset>
         <legend>기본 정보</legend>
         <div class="form-grid">
-          <div>
-            <label for="project-id">프로젝트 ID</label>
-            <input id="project-id" name="id" pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="policy-help" required>
-          </div>
-          <div>
-            <label for="project-name">프로젝트명</label>
-            <input id="project-name" name="name" maxlength="100" required>
+          <div class="wide-field">
+            <label for="project-name">프로젝트명 · URL path</label>
+            <input id="project-name" name="name" pattern="[a-z0-9][a-z0-9-]{0,62}" maxlength="63" placeholder="orders" required>
+            <small class="field-hint">소문자 영문·숫자·하이픈만 사용합니다. 생성 후 이름은 바꿀 수 없습니다.</small>
+            <output id="project-endpoint-preview" class="endpoint-preview" aria-live="polite"></output>
           </div>
         </div>
         <label class="check-row"><input id="project-enabled" name="enabled" type="checkbox" checked> 봇 활성화</label>

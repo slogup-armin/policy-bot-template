@@ -59,7 +59,7 @@ policy-bot/
 └── package.json
 ```
 
-Teams 연결은 `@microsoft/teams.apps` 2.0.14를 사용한다. 활성 프로젝트마다 별도 Teams 앱 자격 증명과 `/api/messages/<project-id>` endpoint를 만들고 HTTP adapter 하나를 공유한다. 각 봇은 single-tenant, 사용자·팀 allowlist, DM과 명시적 bot mention, 영속 중복 제거, 처리 중 3건 상한을 적용한다. webhook에는 먼저 typing을 반환하고 답변은 proactive message로 전송한다.
+Teams 연결은 `@microsoft/teams.apps` 2.0.14를 사용한다. 활성 프로젝트마다 별도 Teams 앱 자격 증명과 `/api/messages/<project-name>` endpoint를 만들고 HTTP adapter 하나를 공유한다. 모든 프로젝트는 회사 공통 ngrok domain과 tunnel 하나를 사용한다. 각 봇은 single-tenant, 사용자·팀 allowlist, DM과 명시적 bot mention, 영속 중복 제거, 처리 중 3건 상한을 적용한다. webhook에는 먼저 typing을 반환하고 답변은 proactive message로 전송한다.
 
 ## Teams 실행과 최초 설정
 
@@ -75,12 +75,12 @@ npm run start:teams
 설정이 없으면 Teams listener는 setup mode로 시작하고 `/health`가 `{ "ok": true, "configured": false }`를 반환한다. `http://127.0.0.1:5051/admin`에서 다음 순서로 설정한다.
 
 1. 회사 공통 ngrok domain과 authtoken을 저장한다.
-2. 프로젝트명, Teams Application(client) ID·client secret 값·Tenant ID, 사용자·Team allowlist를 입력한다.
+2. URL-safe 프로젝트명, Teams Application(client) ID·client secret 값·Tenant ID, 사용자·Team allowlist를 입력한다.
 3. 정책·backend·frontend Git source를 필요한 개수만큼 추가한다.
 4. 각 source의 `Git 확인`을 눌러 tracked 파일·폴더를 다중 선택하고 읽는 조건·메모를 적는다.
 5. 프로젝트를 저장하고 프로세스를 재시작한 뒤 표시된 endpoint를 해당 Teams 앱에 등록한다.
 
-활성 프로젝트는 Teams 자격 증명 세 값, allowlist 하나 이상, 이름이 `policy`이고 역할이 `policy`인 source, 코드 source 하나 이상이 필요하다. 프로젝트 ID, Teams app ID, endpoint와 활성 `service/env` scope는 중복될 수 없다. 변경값은 재시작 후 적용된다.
+프로젝트명은 소문자 영문·숫자·하이픈만 허용하며 그대로 `/api/messages/<프로젝트명>`에 연결된다. 생성 후에는 바꿀 수 없다. 활성 프로젝트는 Teams 자격 증명 세 값, allowlist 하나 이상, 이름이 `policy`이고 역할이 `policy`인 source, 코드 source 하나 이상이 필요하다. 프로젝트명, Teams app ID, endpoint와 활성 `service/env` scope는 중복될 수 없다. 변경값은 재시작 후 적용된다.
 
 설정과 secret은 mode `0600`의 `DATA_DIR/settings.json`에 저장되며 관리자 조회 API는 secret을 반환하지 않는다. 기존 `PROJECTS_FILE`과 Teams 환경변수는 설정 파일이 아직 없을 때만 한 번 가져온다. `config/projects.example.json`은 이 이전 경로와 localhost REST 개발용 예시다.
 
@@ -107,7 +107,7 @@ env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" 
 
 첫 질문에서 `data/scopes/<scope-hash>` 아래 source를 clone한다. 이후 질문은 모든 `fetch`와 `pull --ff-only`가 성공한 commit basis로만 답한다. 선택 경로는 Codex 탐색 우선순위이지 접근 제한은 아니다. Codex는 해당 프로젝트의 clone 전체를 읽을 수 있다. 선택 경로 또는 지침이 바뀌면 context hash가 바뀌어 새 thread를 시작한다.
 
-계정·대화·질문·답변·실행·Teams 전달 상태는 SQLite schema v4의 `data/sessions.sqlite`에 저장된다. Teams event key에는 프로젝트 ID, tenant, conversation, activity ID가 포함되며 이전 key도 중복 판정에 사용한다. Teams 전송 성공 후 상태 저장 전에 중단되면 `pending`이 남고 자동 재전송하지 않는다.
+계정·대화·질문·답변·실행·Teams 전달 상태는 SQLite schema v4의 `data/sessions.sqlite`에 저장된다. Teams event key에는 프로젝트명, tenant, conversation, activity ID가 포함되며 이전 key도 중복 판정에 사용한다. Teams 전송 성공 후 상태 저장 전에 중단되면 `pending`이 남고 자동 재전송하지 않는다.
 
 `SIGTERM`·`SIGINT`를 받으면 health가 503으로 바뀌고 새 질문을 중단한다. 진행 중 Git·Codex·device login 작업을 abort한 뒤 Teams와 관리자 listener를 종료한다.
 

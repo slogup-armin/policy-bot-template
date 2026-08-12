@@ -14,7 +14,7 @@
     "login-dialog", "login-form", "login-panel", "logout-button", "more-turns", "network-form",
     "new-project-button", "next-page", "ngrok-authtoken", "ngrok-domain", "ngrok-token-state",
     "notice", "page-state", "previous-page", "project-dialog", "project-dialog-title",
-    "project-enabled", "project-form", "project-id", "project-name", "project-status", "projects",
+    "project-enabled", "project-endpoint-preview", "project-form", "project-name", "project-status", "projects",
     "reading-instructions", "refresh-button", "source-names", "source-path-filter", "source-paths",
     "source-picker-dialog", "source-picker-meta", "source-picker-title", "source-rows", "teams-app-id",
     "teams-password", "teams-password-state", "teams-tenant-id", "turns",
@@ -72,6 +72,7 @@
   elements["add-source"].addEventListener("click", () => appendSourceRow());
   elements["add-guide-entry"].addEventListener("click", () => appendGuideRow());
   elements["project-enabled"].addEventListener("change", syncProjectRequirements);
+  elements["project-name"].addEventListener("input", updateProjectEndpointPreview);
   elements["close-source-picker"].addEventListener("click", closeSourcePicker);
   elements["source-picker-dialog"].addEventListener("cancel", (event) => {
     event.preventDefault();
@@ -189,10 +190,8 @@
     const header = document.createElement("header");
     const identity = document.createElement("div");
     const title = document.createElement("h3");
-    title.textContent = project.name;
-    const identifier = document.createElement("p");
-    identifier.textContent = project.id;
-    identity.append(title, identifier);
+    title.textContent = project.id;
+    identity.append(title);
 
     const actions = element("div", "project-actions");
     actions.append(
@@ -251,9 +250,8 @@
     editingProjectPasswordConfigured = project?.teams.passwordConfigured || false;
     elements["project-form"].reset();
     elements["project-dialog-title"].textContent = project ? "프로젝트 수정" : "프로젝트 추가";
-    elements["project-id"].value = project?.id || "";
-    elements["project-id"].disabled = Boolean(project);
-    elements["project-name"].value = project?.name || "";
+    elements["project-name"].value = project?.id || "";
+    elements["project-name"].disabled = Boolean(project);
     elements["project-enabled"].checked = project?.enabled ?? true;
     elements["teams-app-id"].value = project?.teams.appId || "";
     elements["teams-tenant-id"].value = project?.teams.tenantId || "";
@@ -270,6 +268,7 @@
     ]) appendSourceRow(source);
     for (const entry of project?.readingGuide.entries || []) appendGuideRow(entry);
     syncProjectRequirements();
+    updateProjectEndpointPreview();
     elements["project-status"].textContent = "";
     elements["project-dialog"].showModal();
   }
@@ -286,6 +285,13 @@
     elements["teams-app-id"].required = required;
     elements["teams-tenant-id"].required = required;
     elements["teams-password"].required = required && !editingProjectPasswordConfigured;
+  }
+
+  function updateProjectEndpointPreview() {
+    const name = elements["project-name"].value.trim() || "<프로젝트명>";
+    const domain = settings.network?.ngrokDomain || "<ngrok-domain>";
+    elements["project-endpoint-preview"].textContent =
+      `Teams endpoint: https://${domain}/api/messages/${name}`;
   }
 
   function appendSourceRow(source = {}) {
@@ -474,9 +480,10 @@
 
   async function saveProject(event) {
     event.preventDefault();
+    const projectName = elements["project-name"].value.trim();
     const project = {
-      id: elements["project-id"].value.trim(),
-      name: elements["project-name"].value.trim(),
+      id: projectName,
+      name: projectName,
       enabled: elements["project-enabled"].checked,
       teams: {
         appId: elements["teams-app-id"].value.trim(),

@@ -257,6 +257,10 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.match(page.body, /Policy Bot 운영실/);
   assert.match(page.body, /프로젝트 추가/);
   assert.match(page.body, /Client secret 값/);
+  assert.match(page.body, /프로젝트명 · URL path/);
+  assert.match(page.body, /project-endpoint-preview/);
+  assert.doesNotMatch(page.body, /id="project-id"/);
+  assert.match(page.body, /모든 프로젝트가 이 ngrok 하나를 공유/);
   assert.match(page.body, /source-picker-dialog/);
   assert.match(page.body, /읽을 파일·폴더 선택/);
   assert.match(page.headers["content-security-policy"], /frame-ancestors 'none'/);
@@ -328,7 +332,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
     method: "PATCH",
     url: "/api/admin/projects/orders-dev",
     token,
-    body: JSON.stringify({ name: "주문 운영", teams: { password: "" } }),
+    body: JSON.stringify({ name: "orders-dev", teams: { password: "" } }),
   });
   assert.equal(updated.status, 200);
   assert.equal((await settings.get({ secrets: true })).projects[0].teams.password,
@@ -440,7 +444,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
 function adminProject() {
   return {
     id: "orders-dev",
-    name: "주문 개발",
+    name: "orders-dev",
     enabled: true,
     teams: {
       appId: "11111111-1111-4111-8111-111111111111",
