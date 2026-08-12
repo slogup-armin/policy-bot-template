@@ -6,8 +6,9 @@ import { fileURLToPath } from "node:url";
 import { normalizeCodexAccountId } from "./accounts.mjs";
 import { DeviceLoginError, createDeviceLoginManager } from "./device-login.mjs";
 import { SessionStoreError } from "./sessions.mjs";
+import { SettingsError, createSettingsStore } from "./settings.mjs";
 
-const MAX_ADMIN_BODY_BYTES = 4 * 1024;
+const MAX_ADMIN_BODY_BYTES = 64 * 1024;
 const ASSET_DIRECTORY = fileURLToPath(new URL("../public", import.meta.url));
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
@@ -21,9 +22,8 @@ class AdminRequestError extends Error {
 
 function adminConfiguration(source = process.env) {
   const token = String(source.POLICY_BOT_ADMIN_TOKEN || "");
-  if (!token) return null;
-  if (Buffer.byteLength(token, "utf8") < 32 || Buffer.byteLength(token, "utf8") > 256
-    || /\s/.test(token)) {
+  if (token && (Buffer.byteLength(token, "utf8") < 32 || Buffer.byteLength(token, "utf8") > 256
+    || /\s/.test(token))) {
     throw new TypeError("POLICY_BOT_ADMIN_TOKEN must be 32-256 non-whitespace bytes");
   }
   const host = String(source.POLICY_BOT_ADMIN_HOST || "127.0.0.1").trim();
@@ -34,14 +34,17 @@ function adminConfiguration(source = process.env) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new TypeError("POLICY_BOT_ADMIN_PORT must be an integer from 1 through 65535");
   }
-  return { host, port, token };
+  const allowedHosts = commaSeparatedHosts(source.POLICY_BOT_ADMIN_ALLOWED_HOSTS);
+  return { allowedHosts, host, port, token };
 }
 
 function createAdminRequestHandler({
   sessions,
   logins,
+  settings,
   token,
   verifyAccount,
+  allowedHosts = [],
   assetDirectory = ASSET_DIRECTORY,
 }) {
   if (!sessions?.listAccounts || !sessions?.listConversations || !sessions?.getConversation
@@ -51,8 +54,13 @@ function createAdminRequestHandler({
   if (!logins?.start || !logins?.get || !logins?.cancel) {
     throw new TypeError("admin device login manager is required");
   }
+  if (!settings?.get || !settings?.updateNetwork || !settings?.createProject
+    || !settings?.updateProject || !settings?.deleteProject) {
+    throw new TypeError("admin settings store is required");
+  }
   if (typeof verifyAccount !== "function") throw new TypeError("account verification is required");
-  const expectedToken = tokenDigest(token);
+  const expectedToken = token ? tokenDigest(token) : null;
+  const acceptedHosts = new Set([...LOOPBACK_HOSTS, ...allowedHosts]);
   const assets = new Map([
     ["/admin", ["admin.html", "text/html; charset=utf-8"]],
     ["/admin/", ["admin.html", "text/html; charset=utf-8"]],
@@ -62,7 +70,7 @@ function createAdminRequestHandler({
 
   return async function adminRequestHandler(request, response) {
     try {
-      const host = validatedHost(request.headers.host);
+      const host = validatedHost(request.headers.host, acceptedHosts);
       const url = new URL(request.url || "/", `http://${host}`);
       const asset = request.method === "GET" ? assets.get(url.pathname) : null;
       if (asset) return sendAsset(response, assetDirectory, ...asset);
@@ -73,6 +81,39 @@ function createAdminRequestHandler({
         return sendJson(response, 401, { ok: false, error: "unauthorized" }, {
           "www-authenticate": 'Bearer realm="policy-bot-admin"',
         });
+      }
+
+      if (request.method === "GET" && url.pathname === "/api/admin/settings") {
+        return sendJson(response, 200, { ok: true, data: await settings.get() });
+      }
+      if (request.method === "PATCH" && url.pathname === "/api/admin/network") {
+        requireMutation(request, host);
+        return sendJson(response, 200, {
+          ok: true,
+          data: await settings.updateNetwork(await readJson(request)),
+        });
+      }
+      if (request.method === "POST" && url.pathname === "/api/admin/projects") {
+        requireMutation(request, host);
+        return sendJson(response, 201, {
+          ok: true,
+          data: await settings.createProject(await readJson(request)),
+        });
+      }
+      const projectMatch = url.pathname.match(/^\/api\/admin\/projects\/([^/]+)$/);
+      if (projectMatch && (request.method === "PATCH" || request.method === "DELETE")) {
+        const projectId = projectIdFromPath(projectMatch[1]);
+        requireMutation(request, host);
+        if (request.method === "PATCH") {
+          return sendJson(response, 200, {
+            ok: true,
+            data: await settings.updateProject(projectId, await readJson(request)),
+          });
+        }
+        if (request.method === "DELETE") {
+          await settings.deleteProject(projectId);
+          return sendJson(response, 200, { ok: true });
+        }
       }
 
       if (request.method === "GET" && url.pathname === "/api/admin/accounts") {
@@ -150,14 +191,18 @@ function createAdminRequestHandler({
     } catch (error) {
       const status = error instanceof AdminRequestError || error instanceof DeviceLoginError
         ? error.status
-        : error instanceof SessionStoreError
-          ? 503
-          : 500;
+        : error instanceof SettingsError
+          ? settingsErrorStatus(error)
+          : error instanceof SessionStoreError
+            ? 503
+            : 500;
       const message = error instanceof AdminRequestError || error instanceof DeviceLoginError
         ? error.message
-        : status === 503
-          ? "session storage unavailable"
-          : "admin request failed";
+        : error instanceof SettingsError && error.code !== "STORAGE"
+          ? error.message
+          : status === 503
+            ? "admin storage unavailable"
+            : "admin request failed";
       return sendJson(response, status, { ok: false, error: message });
     }
   };
@@ -169,10 +214,14 @@ async function startAdminServer({
   sessions,
   source = process.env,
   loginManager,
+  settingsStore,
   verifyAccount,
 } = {}) {
   const config = adminConfiguration(source);
-  if (!config) return null;
+  const settings = settingsStore || createSettingsStore({
+    filePath: join(dataDirectory, "settings.json"),
+  });
+  await settings.initialize();
   const logins = loginManager || createDeviceLoginManager({
     accountEnvironment,
     dataDirectory,
@@ -181,8 +230,10 @@ async function startAdminServer({
   const server = createServer(createAdminRequestHandler({
     sessions,
     logins,
+    settings,
     token: config.token,
     verifyAccount,
+    allowedHosts: config.allowedHosts,
   }));
   await listen(server, config.port, config.host);
   return {
@@ -192,6 +243,20 @@ async function startAdminServer({
       await Promise.all([close(server), logins.dispose?.()]);
     },
   };
+}
+
+function projectIdFromPath(segment) {
+  try {
+    const value = decodeURIComponent(segment);
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(value)) throw new Error();
+    return value;
+  } catch {
+    throw new AdminRequestError(400, "invalid project ID");
+  }
+}
+
+function settingsErrorStatus(error) {
+  return ({ INVALID: 400, NOT_FOUND: 404, CONFLICT: 409, STORAGE: 503 })[error.code] || 500;
 }
 
 async function existingAccount(sessions, accountId) {
@@ -246,14 +311,27 @@ function turnPagination(url) {
   return { limit, beforeTurnId };
 }
 
-function validatedHost(value) {
+function validatedHost(value, allowedHosts = LOOPBACK_HOSTS) {
   try {
     const host = String(value || "");
-    if (!host || !LOOPBACK_HOSTS.has(new URL(`http://${host}`).hostname)) throw new Error();
+    if (!host || !allowedHosts.has(new URL(`http://${host}`).hostname.toLowerCase())) throw new Error();
     return host;
   } catch {
-    throw new AdminRequestError(421, "loopback host required");
+    throw new AdminRequestError(421, "admin host is not allowed");
   }
+}
+
+function commaSeparatedHosts(value) {
+  return String(value || "").split(",").map((item) => item.trim().toLowerCase()).filter(Boolean)
+    .map((host) => {
+      try {
+        const url = new URL(`http://${host}`);
+        if (url.hostname.toLowerCase() !== host || url.port || url.pathname !== "/") throw new Error();
+        return host;
+      } catch {
+        throw new TypeError("POLICY_BOT_ADMIN_ALLOWED_HOSTS must contain hostnames without ports");
+      }
+    });
 }
 
 function requireMutation(request, host) {
@@ -271,6 +349,7 @@ function tokenDigest(value) {
 }
 
 function authorized(value, expectedToken) {
+  if (expectedToken === null) return true;
   const match = String(value || "").match(/^Bearer ([^\s]+)$/);
   if (!match) return false;
   return timingSafeEqual(createHash("sha256").update(match[1]).digest(), expectedToken);

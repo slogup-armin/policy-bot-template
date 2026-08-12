@@ -9,6 +9,7 @@ import { codexAccountEnvironment } from "../src/accounts.mjs";
 import { adminConfiguration, createAdminRequestHandler } from "../src/admin.mjs";
 import { createDeviceLoginManager } from "../src/device-login.mjs";
 import { createSessionStore } from "../src/sessions.mjs";
+import { createSettingsStore } from "../src/settings.mjs";
 
 const temporaryDirectories = [];
 
@@ -187,7 +188,7 @@ test("device login 종료가 응답 없는 child를 강제 종료할 때까지 �
   assert.deepEqual(children[0].killSignals, ["SIGTERM", "SIGKILL"]);
 });
 
-test("관리자 API가 token, loopback, same-origin 뒤에서 계정과 대화를 관리한다", async () => {
+test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 무인증을 지원한다", async () => {
   const root = await temporaryDirectory();
   const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
   const key = "a".repeat(64);
@@ -207,12 +208,15 @@ test("관리자 API가 token, loopback, same-origin 뒤에서 계정과 대화�
   );
   await sessions.registerAccount("account-b");
   await sessions.setAccountStatus("account-b", "ready");
+  const settings = createSettingsStore({ filePath: join(root, "settings.json") });
+  await settings.initialize();
   const token = "a".repeat(32);
   const loginCalls = [];
   const verificationCalls = [];
   let verificationAllowed = false;
   const handler = createAdminRequestHandler({
     sessions,
+    settings,
     token,
     verifyAccount: async (accountId) => {
       verificationCalls.push(accountId);
@@ -235,12 +239,56 @@ test("관리자 API가 token, loopback, same-origin 뒤에서 계정과 대화�
   const page = await adminRequest(handler, { url: "/admin" });
   assert.equal(page.status, 200);
   assert.match(page.body, /Policy Bot 운영실/);
+  assert.match(page.body, /프로젝트 추가/);
+  assert.match(page.body, /Client secret 값/);
   assert.match(page.headers["content-security-policy"], /frame-ancestors 'none'/);
 
   const accounts = await adminRequest(handler, { url: "/api/admin/accounts", token });
   assert.equal(accounts.status, 200);
   assert.equal(JSON.parse(accounts.body).data.length, 2);
   assert.equal(accounts.body.includes(token), false);
+
+  const network = await adminRequest(handler, {
+    method: "PATCH",
+    url: "/api/admin/network",
+    token,
+    body: JSON.stringify({
+      ngrokDomain: "company.ngrok.app",
+      ngrokAuthtoken: "ngrok-secret-value",
+    }),
+  });
+  assert.equal(network.status, 200);
+  assert.equal(network.body.includes("ngrok-secret-value"), false);
+  const project = await adminRequest(handler, {
+    method: "POST",
+    url: "/api/admin/projects",
+    token,
+    body: JSON.stringify(adminProject()),
+  });
+  assert.equal(project.status, 201);
+  assert.equal(project.body.includes("teams-secret-value"), false);
+  assert.equal(JSON.parse(project.body).data.messagingEndpoint,
+    "https://company.ngrok.app/api/messages/orders-dev");
+  const configured = await adminRequest(handler, { url: "/api/admin/settings", token });
+  assert.equal(configured.status, 200);
+  assert.equal(JSON.parse(configured.body).data.projects.length, 1);
+  assert.equal(configured.body.includes("secret-value"), false);
+  const duplicate = await adminRequest(handler, {
+    method: "POST",
+    url: "/api/admin/projects",
+    token,
+    body: JSON.stringify(adminProject()),
+  });
+  assert.equal(duplicate.status, 409);
+  const updated = await adminRequest(handler, {
+    method: "PATCH",
+    url: "/api/admin/projects/orders-dev",
+    token,
+    body: JSON.stringify({ name: "주문 운영", teams: { password: "" } }),
+  });
+  assert.equal(updated.status, 200);
+  assert.equal((await settings.get({ secrets: true })).projects[0].teams.password,
+    "teams-secret-value");
 
   const rejectedMutation = await adminRequest(handler, {
     method: "POST",
@@ -299,12 +347,70 @@ test("관리자 API가 token, loopback, same-origin 뒤에서 계정과 대화�
   assert.deepEqual(loginCalls, ["new-account"]);
   assert.equal(JSON.parse(login.body).data.userCode, "CODE");
 
-  assert.deepEqual(adminConfiguration({}), null);
+  const removed = await adminRequest(handler, {
+    method: "DELETE",
+    url: "/api/admin/projects/orders-dev",
+    token,
+  });
+  assert.equal(removed.status, 200);
+  assert.equal((await settings.get()).projects.length, 0);
+
+  assert.deepEqual(adminConfiguration({}), {
+    allowedHosts: [],
+    host: "127.0.0.1",
+    port: 5051,
+    token: "",
+  });
   assert.throws(
     () => adminConfiguration({ POLICY_BOT_ADMIN_TOKEN: "short" }),
     /32-256/,
   );
+  assert.deepEqual(adminConfiguration({
+    POLICY_BOT_ADMIN_ALLOWED_HOSTS: "admin.internal.example,10.0.0.8",
+  }).allowedHosts, ["admin.internal.example", "10.0.0.8"]);
+
+  const unprotected = createAdminRequestHandler({
+    sessions,
+    settings,
+    token: "",
+    allowedHosts: ["admin.internal.example"],
+    verifyAccount: async () => {},
+    logins: { cancel() {}, get() { return null; }, async start() {} },
+  });
+  const internal = await adminRequest(unprotected, {
+    url: "/api/admin/settings",
+    host: "admin.internal.example:5051",
+  });
+  assert.equal(internal.status, 200);
+  const internalMutation = await adminRequest(unprotected, {
+    method: "PATCH",
+    url: "/api/admin/network",
+    host: "admin.internal.example:5051",
+    origin: "http://admin.internal.example:5051",
+    body: JSON.stringify({ ngrokDomain: "internal.ngrok.app", ngrokAuthtoken: "" }),
+  });
+  assert.equal(internalMutation.status, 200);
 });
+
+function adminProject() {
+  return {
+    id: "orders-dev",
+    name: "주문 개발",
+    enabled: true,
+    teams: {
+      appId: "11111111-1111-4111-8111-111111111111",
+      password: "teams-secret-value",
+      tenantId: "22222222-2222-4222-8222-222222222222",
+      allowedUserIds: ["user-1"],
+      allowedTeamIds: [],
+    },
+    sources: [
+      { name: "policy", role: "policy", url: "https://git.example/policy.git", branch: "main" },
+      { name: "backend", role: "backend", url: "https://git.example/backend.git", branch: "main" },
+    ],
+    readingGuide: { instructions: "정책 우선", entries: [] },
+  };
+}
 
 function respondingSpawn(children) {
   return (command, args, options) => {

@@ -48,6 +48,30 @@
 
       <p id="notice" class="notice" role="status" aria-live="polite"></p>
 
+      <section class="panel" aria-labelledby="settings-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">프로젝트 설정</p>
+            <h2 id="settings-title">Teams 봇</h2>
+          </div>
+          <button id="new-project-button" type="button">프로젝트 추가</button>
+        </div>
+
+        <form id="network-form" class="network-form">
+          <div>
+            <label for="ngrok-domain">ngrok 도메인</label>
+            <input id="ngrok-domain" name="ngrokDomain" placeholder="bot.example.ngrok.app">
+          </div>
+          <div>
+            <label for="ngrok-authtoken">ngrok authtoken <span id="ngrok-token-state" class="field-state"></span></label>
+            <input id="ngrok-authtoken" name="ngrokAuthtoken" type="password" autocomplete="new-password" placeholder="비워두면 기존 값 유지">
+          </div>
+          <button type="submit">네트워크 저장</button>
+        </form>
+
+        <div id="projects" class="project-grid" aria-live="polite"></div>
+      </section>
+
       <section class="panel" aria-labelledby="accounts-title">
         <div class="panel-heading">
           <div>
@@ -129,6 +153,84 @@
     <dl id="conversation-meta" class="metadata"></dl>
     <div id="turns" class="turns"></div>
     <button id="more-turns" class="quiet-button" type="button" hidden>이전 기록 더 보기</button>
+  </dialog>
+
+  <dialog id="project-dialog" class="project-dialog" aria-labelledby="project-dialog-title">
+    <div class="dialog-heading">
+      <div>
+        <p class="eyebrow">프로젝트 설정</p>
+        <h2 id="project-dialog-title">프로젝트 추가</h2>
+      </div>
+      <button id="close-project" class="icon-button" type="button" aria-label="닫기">×</button>
+    </div>
+    <form id="project-form">
+      <fieldset>
+        <legend>기본 정보</legend>
+        <div class="form-grid">
+          <div>
+            <label for="project-id">프로젝트 ID</label>
+            <input id="project-id" name="id" pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="policy-help" required>
+          </div>
+          <div>
+            <label for="project-name">프로젝트명</label>
+            <input id="project-name" name="name" maxlength="100" required>
+          </div>
+        </div>
+        <label class="check-row"><input id="project-enabled" name="enabled" type="checkbox" checked> 봇 활성화</label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Teams 봇</legend>
+        <div class="form-grid">
+          <div>
+            <label for="teams-app-id">Application (client) ID</label>
+            <input id="teams-app-id" name="appId" autocomplete="off" required>
+          </div>
+          <div>
+            <label for="teams-tenant-id">Tenant ID</label>
+            <input id="teams-tenant-id" name="tenantId" autocomplete="off" required>
+          </div>
+          <div class="wide-field">
+            <label for="teams-password">Client secret 값 <span id="teams-password-state" class="field-state"></span></label>
+            <input id="teams-password" name="password" type="password" autocomplete="new-password" placeholder="비워두면 기존 값 유지">
+          </div>
+          <div>
+            <label for="allowed-user-ids">허용 사용자 ID</label>
+            <textarea id="allowed-user-ids" name="allowedUserIds" rows="3" placeholder="한 줄에 하나 · 활성화 시 사용자/Team 중 하나 이상"></textarea>
+          </div>
+          <div>
+            <label for="allowed-team-ids">허용 Team ID</label>
+            <textarea id="allowed-team-ids" name="allowedTeamIds" rows="3" placeholder="한 줄에 하나 · 활성화 시 사용자/Team 중 하나 이상"></textarea>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Git 소스</legend>
+        <div class="fieldset-heading row-actions">
+          <button id="add-source" class="quiet-button small-button" type="button">소스 추가</button>
+        </div>
+        <div id="source-rows" class="repeating-rows"></div>
+      </fieldset>
+
+      <fieldset>
+        <legend>읽기 가이드</legend>
+        <label for="reading-instructions">공통 지침</label>
+        <textarea id="reading-instructions" name="instructions" rows="4" placeholder="정책과 코드가 충돌하면 어떤 근거를 우선할지 적으세요."></textarea>
+        <div class="fieldset-heading subheading">
+          <strong>선택 경로</strong>
+          <button id="add-guide-entry" class="quiet-button small-button" type="button">경로 추가</button>
+        </div>
+        <datalist id="source-names"></datalist>
+        <div id="guide-rows" class="repeating-rows"></div>
+      </fieldset>
+
+      <p id="project-status" class="notice" role="status" aria-live="polite"></p>
+      <div class="dialog-actions">
+        <button id="cancel-project" class="quiet-button" type="button">취소</button>
+        <button type="submit">저장</button>
+      </div>
+    </form>
   </dialog>
 </body>
 </html>

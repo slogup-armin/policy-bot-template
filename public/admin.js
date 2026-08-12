@@ -4,12 +4,17 @@
   const PAGE_SIZE = 25;
   const TURN_PAGE_SIZE = 50;
   const elements = Object.fromEntries([
-    "account-form", "account-id", "accounts", "admin-token", "cancel-login", "close-conversation",
-    "close-login", "connection-state", "conversation-count", "conversation-dialog",
+    "account-form", "account-id", "accounts", "add-guide-entry", "add-source", "admin-token",
+    "allowed-team-ids", "allowed-user-ids", "cancel-login", "cancel-project", "close-conversation",
+    "close-login", "close-project", "connection-state", "conversation-count", "conversation-dialog",
     "conversation-meta", "conversation-title", "conversations", "copy-code", "dashboard",
-    "device-account", "device-code", "device-link", "device-pending", "device-status", "login-dialog",
-    "login-form", "login-panel", "logout-button", "more-turns", "next-page", "notice", "page-state",
-    "previous-page", "refresh-button", "turns",
+    "device-account", "device-code", "device-link", "device-pending", "device-status", "guide-rows",
+    "login-dialog", "login-form", "login-panel", "logout-button", "more-turns", "network-form",
+    "new-project-button", "next-page", "ngrok-authtoken", "ngrok-domain", "ngrok-token-state",
+    "notice", "page-state", "previous-page", "project-dialog", "project-dialog-title",
+    "project-enabled", "project-form", "project-id", "project-name", "project-status", "projects",
+    "reading-instructions", "refresh-button", "source-names", "source-rows", "teams-app-id",
+    "teams-password", "teams-password-state", "teams-tenant-id", "turns",
   ].map((id) => [id, document.getElementById(id)]));
 
   let adminToken = "";
@@ -19,8 +24,11 @@
   let conversationCursorHistory = [];
   let conversationRequestId = 0;
   let currentConversation = null;
+  let editingProjectId = null;
+  let editingProjectPasswordConfigured = false;
   let loginAccountId = null;
   let loginTimer = null;
+  let settings = { network: {}, projects: [] };
 
   elements["login-form"].addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -48,6 +56,18 @@
     currentConversation = null;
   });
   elements["more-turns"].addEventListener("click", loadMoreTurns);
+  elements["network-form"].addEventListener("submit", saveNetwork);
+  elements["new-project-button"].addEventListener("click", () => openProjectForm());
+  elements["project-form"].addEventListener("submit", saveProject);
+  elements["close-project"].addEventListener("click", closeProjectForm);
+  elements["cancel-project"].addEventListener("click", closeProjectForm);
+  elements["project-dialog"].addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeProjectForm();
+  });
+  elements["add-source"].addEventListener("click", () => appendSourceRow());
+  elements["add-guide-entry"].addEventListener("click", () => appendGuideRow());
+  elements["project-enabled"].addEventListener("change", syncProjectRequirements);
 
   async function unlock(generation) {
     try {
@@ -55,7 +75,7 @@
       if (generation !== authGeneration) return;
       elements["login-panel"].hidden = true;
       elements.dashboard.hidden = false;
-      elements["logout-button"].hidden = false;
+      elements["logout-button"].hidden = !adminToken;
       elements["connection-state"].textContent = "연결됨";
       elements["connection-state"].classList.add("connected");
       setNotice("운영 데이터에 연결했습니다.", "success");
@@ -95,6 +115,13 @@
     elements["conversation-title"].textContent = "";
     elements["conversation-meta"].replaceChildren();
     elements.turns.replaceChildren();
+    settings = { network: {}, projects: [] };
+    editingProjectId = null;
+    editingProjectPasswordConfigured = false;
+    elements.projects.replaceChildren();
+    elements["network-form"].reset();
+    elements["source-rows"].replaceChildren();
+    elements["guide-rows"].replaceChildren();
     elements["more-turns"].hidden = true;
     elements["device-account"].textContent = "";
     elements["device-code"].textContent = "";
@@ -104,6 +131,7 @@
     elements["cancel-login"].hidden = true;
     if (elements["login-dialog"].open) elements["login-dialog"].close();
     if (elements["conversation-dialog"].open) elements["conversation-dialog"].close();
+    if (elements["project-dialog"].open) elements["project-dialog"].close();
   }
 
   function logout() {
@@ -118,7 +146,248 @@
   }
 
   async function refresh() {
-    await Promise.all([loadAccounts(), loadConversations()]);
+    await Promise.all([loadSettings(), loadAccounts(), loadConversations()]);
+  }
+
+  async function loadSettings() {
+    const { data } = await api("/api/admin/settings");
+    settings = data;
+    renderSettings();
+  }
+
+  function renderSettings() {
+    elements["ngrok-domain"].value = settings.network?.ngrokDomain || "";
+    elements["ngrok-authtoken"].value = "";
+    elements["ngrok-token-state"].textContent = settings.network?.ngrokAuthtokenConfigured
+      ? "(저장됨)"
+      : "(미설정)";
+
+    if (!settings.projects.length) {
+      const empty = element("p", "empty-state");
+      empty.textContent = "등록된 프로젝트가 없습니다.";
+      elements.projects.replaceChildren(empty);
+      return;
+    }
+    elements.projects.replaceChildren(...settings.projects.map(projectCard));
+  }
+
+  function projectCard(project) {
+    const card = element("article", "project-card");
+    const header = document.createElement("header");
+    const identity = document.createElement("div");
+    const title = document.createElement("h3");
+    title.textContent = project.name;
+    const identifier = document.createElement("p");
+    identifier.textContent = project.id;
+    identity.append(title, identifier);
+
+    const actions = element("div", "project-actions");
+    actions.append(
+      statusBadge(project.enabled ? "ready" : "disabled"),
+      actionButton("수정", () => openProjectForm(project), "quiet-button"),
+      actionButton("삭제", () => deleteProject(project), "danger-button"),
+    );
+    header.append(identity, actions);
+    card.append(header);
+
+    const credentials = document.createElement("p");
+    credentials.textContent = `Teams ${project.teams.appId} · secret ${project.teams.passwordConfigured ? "저장됨" : "미설정"}`;
+    card.append(credentials);
+    if (project.messagingEndpoint) {
+      const endpoint = document.createElement("p");
+      endpoint.append("메시지 주소 ", Object.assign(document.createElement("code"), {
+        textContent: project.messagingEndpoint,
+      }));
+      card.append(endpoint);
+    }
+    if (project.restartRequired) {
+      const restart = document.createElement("p");
+      restart.textContent = "저장값 적용을 위해 서버 재시작 필요";
+      restart.className = "notice error";
+      card.append(restart);
+    }
+    const sources = element("div", "source-summary");
+    sources.append(...project.sources.map((source) => {
+      const item = document.createElement("span");
+      item.textContent = `${source.role}: ${source.name}`;
+      return item;
+    }));
+    card.append(sources);
+    return card;
+  }
+
+  async function saveNetwork(event) {
+    event.preventDefault();
+    try {
+      await api("/api/admin/network", {
+        method: "PATCH",
+        body: JSON.stringify({
+          ngrokDomain: elements["ngrok-domain"].value.trim(),
+          ngrokAuthtoken: elements["ngrok-authtoken"].value.trim(),
+        }),
+      });
+      await loadSettings();
+      setNotice("네트워크 설정을 저장했습니다.", "success");
+    } catch (error) {
+      setNotice(error.message, "error");
+    }
+  }
+
+  function openProjectForm(project = null) {
+    editingProjectId = project?.id || null;
+    editingProjectPasswordConfigured = project?.teams.passwordConfigured || false;
+    elements["project-form"].reset();
+    elements["project-dialog-title"].textContent = project ? "프로젝트 수정" : "프로젝트 추가";
+    elements["project-id"].value = project?.id || "";
+    elements["project-id"].disabled = Boolean(project);
+    elements["project-name"].value = project?.name || "";
+    elements["project-enabled"].checked = project?.enabled ?? true;
+    elements["teams-app-id"].value = project?.teams.appId || "";
+    elements["teams-tenant-id"].value = project?.teams.tenantId || "";
+    elements["teams-password"].value = "";
+    elements["teams-password-state"].textContent = project?.teams.passwordConfigured ? "(저장됨)" : "(미설정)";
+    elements["allowed-user-ids"].value = (project?.teams.allowedUserIds || []).join("\n");
+    elements["allowed-team-ids"].value = (project?.teams.allowedTeamIds || []).join("\n");
+    elements["reading-instructions"].value = project?.readingGuide.instructions || "";
+    elements["source-rows"].replaceChildren();
+    elements["guide-rows"].replaceChildren();
+    for (const source of project?.sources || [
+      { name: "policy", role: "policy", branch: "main" },
+      { name: "backend", role: "backend", branch: "main" },
+    ]) appendSourceRow(source);
+    for (const entry of project?.readingGuide.entries || []) appendGuideRow(entry);
+    syncProjectRequirements();
+    elements["project-status"].textContent = "";
+    elements["project-dialog"].showModal();
+  }
+
+  function closeProjectForm() {
+    editingProjectId = null;
+    editingProjectPasswordConfigured = false;
+    elements["project-dialog"].close();
+  }
+
+  function syncProjectRequirements() {
+    const required = elements["project-enabled"].checked;
+    elements["teams-app-id"].required = required;
+    elements["teams-tenant-id"].required = required;
+    elements["teams-password"].required = required && !editingProjectPasswordConfigured;
+  }
+
+  function appendSourceRow(source = {}) {
+    const row = element("div", "repeating-row source-row");
+    const name = input("name", source.name || "", { required: true, pattern: "[a-z0-9][a-z0-9._-]{0,63}" });
+    name.addEventListener("input", refreshSourceNames);
+    const role = document.createElement("select");
+    role.name = "role";
+    for (const [value, label] of [["policy", "정책"], ["backend", "백엔드"], ["frontend", "프론트엔드"]]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      role.append(option);
+    }
+    role.value = source.role || "policy";
+    const remove = actionButton("삭제", () => {
+      row.remove();
+      refreshSourceNames();
+    }, "danger-button row-remove");
+    remove.setAttribute("aria-label", "Git 소스 삭제");
+    row.append(
+      field("이름", "source-name", name),
+      field("역할", "source-role", role),
+      field("Git 주소", "source-url", input("url", source.url || "", { required: true })),
+      field("브랜치", "source-branch", input("branch", source.branch || "main", { required: true })),
+      remove,
+    );
+    elements["source-rows"].append(row);
+    refreshSourceNames();
+  }
+
+  function appendGuideRow(entry = {}) {
+    const row = element("div", "repeating-row guide-row");
+    const source = input("source", entry.source || "", { required: true });
+    source.setAttribute("list", "source-names");
+    const remove = actionButton("삭제", () => row.remove(), "danger-button row-remove");
+    remove.setAttribute("aria-label", "읽기 경로 삭제");
+    row.append(
+      field("소스", "guide-source", source),
+      field("폴더 또는 파일 경로", "guide-path", input("path", entry.path || "", { required: true })),
+      field("언제 읽나", "guide-read-when", input("readWhen", entry.readWhen || "")),
+      field("메모", "guide-note", input("note", entry.note || "")),
+      remove,
+    );
+    elements["guide-rows"].append(row);
+  }
+
+  function refreshSourceNames() {
+    const names = [...elements["source-rows"].querySelectorAll('[name="name"]')]
+      .map((field) => field.value.trim())
+      .filter(Boolean);
+    elements["source-names"].replaceChildren(...names.map((name) => {
+      const option = document.createElement("option");
+      option.value = name;
+      return option;
+    }));
+  }
+
+  async function saveProject(event) {
+    event.preventDefault();
+    const project = {
+      id: elements["project-id"].value.trim(),
+      name: elements["project-name"].value.trim(),
+      enabled: elements["project-enabled"].checked,
+      teams: {
+        appId: elements["teams-app-id"].value.trim(),
+        password: elements["teams-password"].value.trim(),
+        tenantId: elements["teams-tenant-id"].value.trim(),
+        allowedUserIds: splitList(elements["allowed-user-ids"].value),
+        allowedTeamIds: splitList(elements["allowed-team-ids"].value),
+      },
+      sources: [...elements["source-rows"].querySelectorAll(".source-row")].map((row) => ({
+        name: row.querySelector('[name="name"]').value.trim(),
+        role: row.querySelector('[name="role"]').value,
+        url: row.querySelector('[name="url"]').value.trim(),
+        branch: row.querySelector('[name="branch"]').value.trim(),
+      })),
+      readingGuide: {
+        instructions: elements["reading-instructions"].value.trim(),
+        entries: [...elements["guide-rows"].querySelectorAll(".guide-row")].map((row) => ({
+          source: row.querySelector('[name="source"]').value.trim(),
+          path: row.querySelector('[name="path"]').value.trim(),
+          readWhen: row.querySelector('[name="readWhen"]').value.trim(),
+          note: row.querySelector('[name="note"]').value.trim(),
+        })),
+      },
+    };
+    const isEditing = editingProjectId !== null;
+    const path = isEditing
+      ? `/api/admin/projects/${encodeURIComponent(editingProjectId)}`
+      : "/api/admin/projects";
+    if (isEditing) delete project.id;
+    try {
+      await api(path, { method: isEditing ? "PATCH" : "POST", body: JSON.stringify(project) });
+      closeProjectForm();
+      await loadSettings();
+      setNotice(`프로젝트를 ${isEditing ? "수정" : "추가"}했습니다.`, "success");
+    } catch (error) {
+      elements["project-status"].textContent = error.message;
+      elements["project-status"].className = "notice error";
+    }
+  }
+
+  async function deleteProject(project) {
+    if (!window.confirm(`'${project.name}' 프로젝트를 삭제할까요?`)) return;
+    try {
+      await api(`/api/admin/projects/${encodeURIComponent(project.id)}`, { method: "DELETE" });
+      await loadSettings();
+      setNotice("프로젝트를 삭제했습니다.", "success");
+    } catch (error) {
+      setNotice(error.message, "error");
+    }
+  }
+
+  function splitList(value) {
+    return value.split(/[\n,]+/).map((item) => item.trim()).filter(Boolean);
   }
 
   async function loadAccounts() {
@@ -391,7 +660,7 @@
   async function api(path, options = {}) {
     const generation = authGeneration;
     const method = options.method || "GET";
-    const headers = { authorization: `Bearer ${adminToken}` };
+    const headers = adminToken ? { authorization: `Bearer ${adminToken}` } : {};
     if (method !== "GET") {
       headers["content-type"] = "application/json";
       headers["x-policy-bot-admin"] = "1";
@@ -475,6 +744,22 @@
     return button;
   }
 
+  function input(name, value, properties = {}) {
+    const control = document.createElement("input");
+    control.name = name;
+    control.value = value;
+    Object.assign(control, properties);
+    return control;
+  }
+
+  function field(labelText, className, control) {
+    const wrapper = element("label", className);
+    const text = document.createElement("span");
+    text.textContent = labelText;
+    wrapper.append(text, control);
+    return wrapper;
+  }
+
   function cell(text) {
     const value = document.createElement("td");
     value.textContent = text;
@@ -509,4 +794,6 @@
       timeStyle: "short",
     }).format(new Date(value));
   }
+
+  void unlock(authGeneration);
 })();

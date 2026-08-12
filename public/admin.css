@@ -27,7 +27,7 @@ body {
     var(--paper);
 }
 
-button, input { font: inherit; }
+button, input, select, textarea { font: inherit; }
 
 button {
   min-height: 2.65rem;
@@ -41,10 +41,10 @@ button {
 }
 
 button:hover { filter: brightness(0.94); }
-button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid #69b69a; outline-offset: 2px; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible { outline: 3px solid #69b69a; outline-offset: 2px; }
 button:disabled { cursor: not-allowed; opacity: 0.45; }
 
-input {
+input, select, textarea {
   min-height: 2.65rem;
   width: 100%;
   border: 1px solid var(--line);
@@ -53,6 +53,8 @@ input {
   color: var(--ink);
   background: white;
 }
+
+textarea { resize: vertical; }
 
 .topbar {
   display: flex;
@@ -118,6 +120,50 @@ label { display: block; margin-bottom: 0.45rem; font-size: 0.85rem; font-weight:
 .panel-heading { display: flex; align-items: end; justify-content: space-between; gap: 1rem; margin-bottom: 1.2rem; }
 .panel-heading h2 { margin-bottom: 0; }
 .account-form { width: min(29rem, 100%); }
+
+.network-form {
+  display: grid;
+  grid-template-columns: minmax(12rem, 1fr) minmax(12rem, 1fr) auto;
+  gap: 0.8rem;
+  align-items: end;
+  padding-bottom: 1.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.field-state { color: var(--muted); font-weight: 500; }
+.project-grid { display: grid; gap: 0.8rem; margin-top: 1.25rem; }
+.project-card { padding: 1rem; border: 1px solid var(--line); border-radius: 1rem; background: #fbfcfb; }
+.project-card header { display: flex; align-items: start; justify-content: space-between; gap: 1rem; }
+.project-card h3 { margin: 0; overflow-wrap: anywhere; }
+.project-card p { margin: 0.55rem 0 0; color: var(--muted); font-size: 0.86rem; overflow-wrap: anywhere; }
+.project-card code { color: var(--ink); }
+.project-actions { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.project-actions button { min-height: 2.25rem; padding: 0.45rem 0.7rem; font-size: 0.82rem; }
+.source-summary { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.8rem; }
+.source-summary span { border-radius: 999px; padding: 0.3rem 0.55rem; color: var(--muted); background: var(--paper); font-size: 0.76rem; }
+
+.project-dialog { width: min(900px, calc(100% - 2rem)); max-height: 90vh; }
+.project-dialog form { display: grid; gap: 1rem; }
+fieldset { min-width: 0; margin: 0; border: 1px solid var(--line); border-radius: 0.9rem; padding: 1rem; }
+legend { padding: 0 0.35rem; font-weight: 800; }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.8rem; }
+.wide-field { grid-column: 1 / -1; }
+.check-row { display: flex; align-items: center; gap: 0.55rem; width: fit-content; margin-top: 0.8rem; }
+.check-row input { min-height: auto; width: auto; }
+.fieldset-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.8rem; margin-bottom: 0.8rem; }
+.row-actions { justify-content: flex-end; }
+.subheading { margin-top: 1rem; }
+.small-button { min-height: 2.2rem; padding: 0.4rem 0.65rem; font-size: 0.8rem; }
+.repeating-rows { display: grid; gap: 0.65rem; }
+.repeating-row { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 0.55rem; align-items: end; padding: 0.75rem; border-radius: 0.75rem; background: var(--paper); }
+.source-name, .guide-source { grid-column: span 2; }
+.source-role { grid-column: span 2; }
+.source-url { grid-column: span 4; }
+.source-branch { grid-column: span 3; }
+.guide-path { grid-column: span 4; }
+.guide-read-when, .guide-note { grid-column: span 3; }
+.row-remove { grid-column: span 1; min-width: 2.5rem; padding-inline: 0.6rem; }
+.empty-state { margin: 0; padding: 1rem; color: var(--muted); text-align: center; }
 
 .quiet-button {
   border: 1px solid var(--line);
@@ -196,6 +242,9 @@ dialog::backdrop { background: rgb(16 25 21 / 52%); backdrop-filter: blur(3px); 
   .hero, .panel-heading { align-items: stretch; flex-direction: column; }
   .account-form, .input-row { flex-direction: column; width: 100%; }
   .account-grid { grid-template-columns: 1fr; }
+  .network-form, .form-grid { grid-template-columns: 1fr; }
+  .wide-field { grid-column: auto; }
+  .repeating-row > * { grid-column: 1 / -1; }
 }
 
 @media (prefers-reduced-motion: no-preference) {
