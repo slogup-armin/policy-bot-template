@@ -526,5 +526,6 @@ export {
   RepositorySyncError,
   createRepositoryManager,
   loadProjects,
+  normalizeRepository,
   scopeId,
 };
