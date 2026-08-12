@@ -20,6 +20,7 @@ import {
   ProjectNotFoundError,
   RepositorySyncError,
   createRepositoryManager,
+  inspectRepository,
   loadProjects,
   scopeId,
 } from "../src/repositories.mjs";
@@ -344,6 +345,55 @@ test("선택 경로를 검증하고 구조화된 읽기 가이드와 hash를 만
   ));
 });
 
+test("Git source를 임시 clone해 선택 가능한 tracked 경로만 반환한다", async () => {
+  const root = await temporaryDirectory();
+  const repository = await gitRepository(root, "inspection");
+  await mkdir(join(repository.source, "docs"));
+  await writeFile(join(repository.source, "docs", "guide.md"), "guide\n");
+  await symlink("tracked.txt", join(repository.source, "linked.txt"));
+  await git(["add", "docs/guide.md", "linked.txt"], repository.source);
+  await commit(repository.source, "add inspection paths");
+  await git(["push", "origin", "main"], repository.source);
+
+  const dataDirectory = join(root, "data");
+  const result = await inspectRepository({
+    dataDirectory,
+    url: repository.url,
+    branch: "main",
+  });
+  assert.equal(result.commit, await repository.head());
+  assert.deepEqual(result.entries, [
+    { path: ".", type: "directory" },
+    { path: "docs", type: "directory" },
+    { path: "docs/guide.md", type: "file" },
+    { path: "tracked.txt", type: "file" },
+  ]);
+  assert.equal(result.truncated, false);
+  assert.deepEqual(await readdir(join(dataDirectory, "repository-inspections")), []);
+
+  await assert.rejects(
+    inspectRepository({ dataDirectory, url: repository.url, branch: "../invalid" }),
+    (error) => error instanceof RepositorySyncError
+      && error.code === "REPOSITORY_CONFIG_INVALID",
+  );
+  const marker = "must-not-leak";
+  await assert.rejects(
+    inspectRepository({
+      dataDirectory,
+      url: repository.url,
+      branch: "main",
+      runGitCommand: async (args) => {
+        if (args[0] === "clone") await mkdir(args.at(-1));
+        throw new Error(marker);
+      },
+    }),
+    (error) => error instanceof RepositorySyncError
+      && error.code === "REPOSITORY_SYNC_FAILED"
+      && !inspect(error, { depth: null }).includes(marker),
+  );
+  assert.deepEqual(await readdir(join(dataDirectory, "repository-inspections")), []);
+});
+
 async function projectFixture({ backendUrl = null, context } = {}) {
   const root = await temporaryDirectory();
   const policy = await gitRepository(root, "policy");
@@ -402,6 +452,7 @@ async function gitRepository(root, name) {
 
   return {
     url,
+    source,
     async advance() {
       revision += 1;
       await writeFile(join(source, "tracked.txt"), `${name}-${revision}\n`);

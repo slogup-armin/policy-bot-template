@@ -232,5 +232,22 @@
       </div>
     </form>
   </dialog>
+
+  <dialog id="source-picker-dialog" class="source-picker-dialog" aria-labelledby="source-picker-title">
+    <div class="dialog-heading">
+      <div>
+        <p class="eyebrow">Git tracked 경로</p>
+        <h2 id="source-picker-title">읽을 파일·폴더 선택</h2>
+      </div>
+      <button id="close-source-picker" class="icon-button" type="button" aria-label="닫기">×</button>
+    </div>
+    <p id="source-picker-meta" class="muted"></p>
+    <label for="source-path-filter">경로 검색</label>
+    <input id="source-path-filter" type="search" autocomplete="off" placeholder="예: docs 또는 src/main">
+    <div id="source-paths" class="source-paths" aria-live="polite"></div>
+    <div class="dialog-actions">
+      <button id="apply-source-paths" type="button">선택 반영</button>
+    </div>
+  </dialog>
 </body>
 </html>

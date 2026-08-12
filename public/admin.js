@@ -2,18 +2,21 @@
   "use strict";
 
   const PAGE_SIZE = 25;
+  const PATH_RENDER_LIMIT = 500;
   const TURN_PAGE_SIZE = 50;
   const elements = Object.fromEntries([
     "account-form", "account-id", "accounts", "add-guide-entry", "add-source", "admin-token",
+    "apply-source-paths",
     "allowed-team-ids", "allowed-user-ids", "cancel-login", "cancel-project", "close-conversation",
-    "close-login", "close-project", "connection-state", "conversation-count", "conversation-dialog",
+    "close-login", "close-project", "close-source-picker", "connection-state", "conversation-count", "conversation-dialog",
     "conversation-meta", "conversation-title", "conversations", "copy-code", "dashboard",
     "device-account", "device-code", "device-link", "device-pending", "device-status", "guide-rows",
     "login-dialog", "login-form", "login-panel", "logout-button", "more-turns", "network-form",
     "new-project-button", "next-page", "ngrok-authtoken", "ngrok-domain", "ngrok-token-state",
     "notice", "page-state", "previous-page", "project-dialog", "project-dialog-title",
     "project-enabled", "project-form", "project-id", "project-name", "project-status", "projects",
-    "reading-instructions", "refresh-button", "source-names", "source-rows", "teams-app-id",
+    "reading-instructions", "refresh-button", "source-names", "source-path-filter", "source-paths",
+    "source-picker-dialog", "source-picker-meta", "source-picker-title", "source-rows", "teams-app-id",
     "teams-password", "teams-password-state", "teams-tenant-id", "turns",
   ].map((id) => [id, document.getElementById(id)]));
 
@@ -28,6 +31,7 @@
   let editingProjectPasswordConfigured = false;
   let loginAccountId = null;
   let loginTimer = null;
+  let sourcePicker = null;
   let settings = { network: {}, projects: [] };
 
   elements["login-form"].addEventListener("submit", async (event) => {
@@ -68,6 +72,13 @@
   elements["add-source"].addEventListener("click", () => appendSourceRow());
   elements["add-guide-entry"].addEventListener("click", () => appendGuideRow());
   elements["project-enabled"].addEventListener("change", syncProjectRequirements);
+  elements["close-source-picker"].addEventListener("click", closeSourcePicker);
+  elements["source-picker-dialog"].addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeSourcePicker();
+  });
+  elements["source-path-filter"].addEventListener("input", renderSourcePaths);
+  elements["apply-source-paths"].addEventListener("click", applySourcePaths);
 
   async function unlock(generation) {
     try {
@@ -100,6 +111,8 @@
     clearTimeout(loginTimer);
     loginTimer = null;
     loginAccountId = null;
+    sourcePicker = null;
+    if (elements["source-picker-dialog"].open) elements["source-picker-dialog"].close();
     elements["admin-token"].value = "";
     elements["account-id"].value = "";
     elements.dashboard.hidden = true;
@@ -262,6 +275,7 @@
   }
 
   function closeProjectForm() {
+    if (elements["source-picker-dialog"].open) closeSourcePicker();
     editingProjectId = null;
     editingProjectPasswordConfigured = false;
     elements["project-dialog"].close();
@@ -287,20 +301,148 @@
       role.append(option);
     }
     role.value = source.role || "policy";
+    const inspectButton = actionButton(
+      "Git 확인",
+      () => inspectSourceRow(row, inspectButton),
+      "quiet-button source-inspect",
+    );
     const remove = actionButton("삭제", () => {
       row.remove();
       refreshSourceNames();
     }, "danger-button row-remove");
     remove.setAttribute("aria-label", "Git 소스 삭제");
+    const status = element("p", "source-status");
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
     row.append(
       field("이름", "source-name", name),
       field("역할", "source-role", role),
       field("Git 주소", "source-url", input("url", source.url || "", { required: true })),
       field("브랜치", "source-branch", input("branch", source.branch || "main", { required: true })),
+      inspectButton,
       remove,
+      status,
     );
     elements["source-rows"].append(row);
     refreshSourceNames();
+  }
+
+  async function inspectSourceRow(row, button) {
+    const name = row.querySelector('[name="name"]').value.trim();
+    const url = row.querySelector('[name="url"]').value.trim();
+    const branch = row.querySelector('[name="branch"]').value.trim();
+    const status = row.querySelector(".source-status");
+    if (!name || !url || !branch) {
+      status.textContent = "이름, Git 주소, 브랜치를 먼저 입력하세요.";
+      status.className = "source-status error";
+      return;
+    }
+    button.disabled = true;
+    status.textContent = "Git 저장소를 확인하고 있습니다.";
+    status.className = "source-status";
+    try {
+      const { data } = await api("/api/admin/sources/inspect", {
+        method: "POST",
+        body: JSON.stringify({ url, branch }),
+      });
+      if (!row.isConnected || !elements["project-dialog"].open) return;
+      status.textContent = `${data.entries.length}개 경로를 확인했습니다.`;
+      openSourcePicker(name, data);
+    } catch (error) {
+      if (!row.isConnected) return;
+      status.textContent = error.message;
+      status.className = "source-status error";
+    } finally {
+      if (row.isConnected) button.disabled = false;
+    }
+  }
+
+  function openSourcePicker(sourceName, data) {
+    const entryPaths = new Set(data.entries.map(({ path }) => path));
+    const selected = new Set(
+      [...elements["guide-rows"].querySelectorAll(".guide-row")]
+        .filter((row) => row.querySelector('[name="source"]').value.trim() === sourceName)
+        .map((row) => row.querySelector('[name="path"]').value.trim())
+        .filter((path) => entryPaths.has(path)),
+    );
+    sourcePicker = { ...data, entryPaths, selected, sourceName };
+    elements["source-picker-title"].textContent = `${sourceName} 읽을 파일·폴더 선택`;
+    elements["source-path-filter"].value = "";
+    renderSourcePaths();
+    elements["source-picker-dialog"].showModal();
+    elements["source-path-filter"].focus();
+  }
+
+  function renderSourcePaths() {
+    if (!sourcePicker) return;
+    const query = elements["source-path-filter"].value.trim().toLowerCase();
+    const matches = sourcePicker.entries.filter(({ path }) => path.toLowerCase().includes(query));
+    const visible = matches.slice(0, PATH_RENDER_LIMIT);
+    const options = visible.map((entry) => {
+      const label = element("label", "path-option");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = sourcePicker.selected.has(entry.path);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) sourcePicker.selected.add(entry.path);
+        else sourcePicker.selected.delete(entry.path);
+        updateSourcePickerMeta(matches.length);
+      });
+      const path = document.createElement("code");
+      path.textContent = entry.path;
+      const type = element("span", "path-type");
+      type.textContent = entry.type === "directory" ? "폴더" : "파일";
+      label.append(checkbox, path, type);
+      return label;
+    });
+    if (!options.length) {
+      const empty = element("p", "empty-state");
+      empty.textContent = "일치하는 경로가 없습니다.";
+      options.push(empty);
+    }
+    elements["source-paths"].replaceChildren(...options);
+    updateSourcePickerMeta(matches.length);
+  }
+
+  function updateSourcePickerMeta(matchCount) {
+    if (!sourcePicker) return;
+    const limited = matchCount > PATH_RENDER_LIMIT
+      ? ` · 검색 결과 중 ${PATH_RENDER_LIMIT}개 표시`
+      : "";
+    const truncated = sourcePicker.truncated ? " · 저장소 경로가 많아 일부만 제공" : "";
+    elements["source-picker-meta"].textContent = [
+      `commit ${sourcePicker.commit.slice(0, 12)}`,
+      `${sourcePicker.selected.size}개 선택${limited}${truncated}`,
+    ].join(" · ");
+  }
+
+  function applySourcePaths() {
+    if (!sourcePicker) return;
+    const rows = [...elements["guide-rows"].querySelectorAll(".guide-row")];
+    for (const row of rows) {
+      const source = row.querySelector('[name="source"]').value.trim();
+      const path = row.querySelector('[name="path"]').value.trim();
+      if (source === sourcePicker.sourceName && sourcePicker.entryPaths.has(path)
+        && !sourcePicker.selected.has(path)) row.remove();
+    }
+    const existing = new Set(
+      [...elements["guide-rows"].querySelectorAll(".guide-row")].map((row) => JSON.stringify([
+        row.querySelector('[name="source"]').value.trim(),
+        row.querySelector('[name="path"]').value.trim(),
+      ])),
+    );
+    for (const path of [...sourcePicker.selected].sort()) {
+      const key = JSON.stringify([sourcePicker.sourceName, path]);
+      if (!existing.has(key)) appendGuideRow({ source: sourcePicker.sourceName, path });
+    }
+    closeSourcePicker();
+  }
+
+  function closeSourcePicker() {
+    sourcePicker = null;
+    elements["source-path-filter"].value = "";
+    elements["source-paths"].replaceChildren();
+    if (elements["source-picker-dialog"].open) elements["source-picker-dialog"].close();
   }
 
   function appendGuideRow(entry = {}) {

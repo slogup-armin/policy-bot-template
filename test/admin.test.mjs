@@ -8,6 +8,7 @@ import { after, test } from "node:test";
 import { codexAccountEnvironment } from "../src/accounts.mjs";
 import { adminConfiguration, createAdminRequestHandler } from "../src/admin.mjs";
 import { createDeviceLoginManager } from "../src/device-login.mjs";
+import { RepositorySyncError } from "../src/repositories.mjs";
 import { createSessionStore } from "../src/sessions.mjs";
 import { createSettingsStore } from "../src/settings.mjs";
 
@@ -212,11 +213,26 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   await settings.initialize();
   const token = "a".repeat(32);
   const loginCalls = [];
+  const inspectionCalls = [];
   const verificationCalls = [];
   let verificationAllowed = false;
   const handler = createAdminRequestHandler({
     sessions,
     settings,
+    inspectSource: async (source) => {
+      inspectionCalls.push(source);
+      if (source.url.includes("unreachable")) {
+        throw new RepositorySyncError("GIT_COMMAND_FAILED");
+      }
+      return {
+        commit: "a".repeat(40),
+        entries: [
+          { path: ".", type: "directory" },
+          { path: "docs/policy.md", type: "file" },
+        ],
+        truncated: false,
+      };
+    },
     token,
     verifyAccount: async (accountId) => {
       verificationCalls.push(accountId);
@@ -241,7 +257,13 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.match(page.body, /Policy Bot 운영실/);
   assert.match(page.body, /프로젝트 추가/);
   assert.match(page.body, /Client secret 값/);
+  assert.match(page.body, /source-picker-dialog/);
+  assert.match(page.body, /읽을 파일·폴더 선택/);
   assert.match(page.headers["content-security-policy"], /frame-ancestors 'none'/);
+  const adminScript = await adminRequest(handler, { url: "/admin/admin.js" });
+  assert.equal(adminScript.status, 200);
+  assert.match(adminScript.body, /\/api\/admin\/sources\/inspect/);
+  assert.match(adminScript.body, /Git 확인/);
 
   const accounts = await adminRequest(handler, { url: "/api/admin/accounts", token });
   assert.equal(accounts.status, 200);
@@ -273,6 +295,28 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.equal(configured.status, 200);
   assert.equal(JSON.parse(configured.body).data.projects.length, 1);
   assert.equal(configured.body.includes("secret-value"), false);
+  const inspected = await adminRequest(handler, {
+    method: "POST",
+    url: "/api/admin/sources/inspect",
+    token,
+    body: JSON.stringify({ url: "https://git.example/policy.git", branch: "main" }),
+  });
+  assert.equal(inspected.status, 200);
+  assert.deepEqual(JSON.parse(inspected.body).data.entries, [
+    { path: ".", type: "directory" },
+    { path: "docs/policy.md", type: "file" },
+  ]);
+  assert.deepEqual(inspectionCalls, [
+    { url: "https://git.example/policy.git", branch: "main" },
+  ]);
+  const inspectionFailure = await adminRequest(handler, {
+    method: "POST",
+    url: "/api/admin/sources/inspect",
+    token,
+    body: JSON.stringify({ url: "https://unreachable.example/private.git", branch: "main" }),
+  });
+  assert.equal(inspectionFailure.status, 502);
+  assert.equal(inspectionFailure.body.includes("unreachable.example"), false);
   const duplicate = await adminRequest(handler, {
     method: "POST",
     url: "/api/admin/projects",
@@ -372,6 +416,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   const unprotected = createAdminRequestHandler({
     sessions,
     settings,
+    inspectSource: async () => ({ commit: "a".repeat(40), entries: [], truncated: false }),
     token: "",
     allowedHosts: ["admin.internal.example"],
     verifyAccount: async () => {},

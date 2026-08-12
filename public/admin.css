@@ -158,11 +158,14 @@ legend { padding: 0 0.35rem; font-weight: 800; }
 .repeating-row { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 0.55rem; align-items: end; padding: 0.75rem; border-radius: 0.75rem; background: var(--paper); }
 .source-name, .guide-source { grid-column: span 2; }
 .source-role { grid-column: span 2; }
-.source-url { grid-column: span 4; }
-.source-branch { grid-column: span 3; }
+.source-url { grid-column: span 3; }
+.source-branch { grid-column: span 2; }
+.source-inspect { grid-column: span 2; }
 .guide-path { grid-column: span 4; }
 .guide-read-when, .guide-note { grid-column: span 3; }
 .row-remove { grid-column: span 1; min-width: 2.5rem; padding-inline: 0.6rem; }
+.source-status { grid-column: 1 / -1; min-height: 1.2rem; margin: 0; color: var(--muted); font-size: 0.8rem; }
+.source-status.error { color: var(--danger); }
 .empty-state { margin: 0; padding: 1rem; color: var(--muted); text-align: center; }
 
 .quiet-button {
@@ -215,6 +218,14 @@ dialog {
 }
 dialog::backdrop { background: rgb(16 25 21 / 52%); backdrop-filter: blur(3px); }
 .conversation-dialog { width: min(780px, calc(100% - 2rem)); max-height: 86vh; }
+.source-picker-dialog { width: min(760px, calc(100% - 2rem)); max-height: 86vh; }
+.source-picker-dialog > .muted { margin: 0.5rem 0 1rem; overflow-wrap: anywhere; }
+.source-paths { display: grid; gap: 0.35rem; max-height: 48vh; margin-top: 0.75rem; overflow: auto; }
+.path-option { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.7rem; align-items: center; margin: 0; padding: 0.6rem 0.7rem; border: 1px solid var(--line); border-radius: 0.7rem; cursor: pointer; }
+.path-option:hover { background: var(--paper); }
+.path-option input { min-height: auto; width: auto; }
+.path-option code { overflow-wrap: anywhere; }
+.path-type { color: var(--muted); font-size: 0.75rem; }
 .dialog-heading { display: flex; justify-content: space-between; gap: 1rem; align-items: start; }
 .icon-button { min-width: 2.4rem; min-height: 2.4rem; padding: 0; border-radius: 50%; color: var(--ink); background: var(--paper); font-size: 1.5rem; }
 .device-code-row { display: flex; align-items: center; gap: 0.65rem; margin: 1rem 0; }

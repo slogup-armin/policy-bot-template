@@ -15,6 +15,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 const IDENTIFIER = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const MAX_INSPECTION_ENTRIES = 10_000;
 
 class ProjectNotFoundError extends Error {
   constructor() {
@@ -76,6 +77,90 @@ function createRepositoryManager({
   }
 
   return { sync };
+}
+
+async function inspectRepository({
+  dataDirectory,
+  url,
+  branch,
+  runGitCommand = runGit,
+} = {}) {
+  if (!dataDirectory) throw new TypeError("dataDirectory is required");
+  let repository;
+  try {
+    repository = normalizeRepository({ name: "inspection", url, branch }, "source");
+  } catch {
+    throw new RepositorySyncError("REPOSITORY_CONFIG_INVALID");
+  }
+
+  const parent = join(resolve(dataDirectory), "repository-inspections");
+  const temporaryPath = join(parent, randomUUID());
+  try {
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    await runGitCommand(
+      [
+        "clone",
+        "--depth", "1",
+        "--filter=blob:none",
+        "--no-checkout",
+        "--single-branch",
+        "--branch", repository.branch,
+        "--no-tags",
+        repository.url,
+        temporaryPath,
+      ],
+      parent,
+      { timeoutMs: 300_000 },
+    );
+    const [commit, tree] = await Promise.all([
+      revision("HEAD", temporaryPath, runGitCommand),
+      runGitCommand(
+        ["ls-tree", "-r", "-z", "--full-tree", "HEAD"],
+        temporaryPath,
+        { maxBufferBytes: 8 * 1024 * 1024 },
+      ),
+    ]);
+    return { commit, ...inspectionEntries(tree) };
+  } catch (error) {
+    throw error instanceof RepositorySyncError
+      ? error
+      : new RepositorySyncError(safeFailureCode(error));
+  } finally {
+    await rm(temporaryPath, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function inspectionEntries(tree) {
+  const entries = new Map([[".", { path: ".", type: "directory" }]]);
+  let truncated = false;
+  for (const record of tree.split("\0")) {
+    const match = record.match(/^(100644|100755) blob [a-f0-9]+\t([\s\S]+)$/);
+    if (!match) continue;
+    const path = match[2];
+    try {
+      contextPath(path, "repository path");
+    } catch {
+      continue;
+    }
+    const parts = path.split("/");
+    const additions = [];
+    for (let index = 1; index < parts.length; index += 1) {
+      const directory = parts.slice(0, index).join("/");
+      if (!entries.has(directory)) additions.push({ path: directory, type: "directory" });
+    }
+    if (!entries.has(path)) additions.push({ path, type: "file" });
+    if (entries.size + additions.length > MAX_INSPECTION_ENTRIES) {
+      truncated = true;
+      break;
+    }
+    for (const entry of additions) entries.set(entry.path, entry);
+  }
+  return {
+    entries: [...entries.values()].sort((left, right) => (
+      left.path === "." ? -1 : right.path === "." ? 1 : left.path.localeCompare(right.path)
+    )),
+    truncated,
+  };
 }
 
 async function syncProject({ dataDirectory, project, runGitCommand }) {
@@ -382,13 +467,17 @@ async function isAncestor(ancestor, descendant, repositoryPath, runGitCommand) {
   }
 }
 
-async function runGit(args, cwd, { timeoutMs = 120_000, signal } = {}) {
+async function runGit(args, cwd, {
+  timeoutMs = 120_000,
+  signal,
+  maxBufferBytes = 1024 * 1024,
+} = {}) {
   try {
     const { stdout } = await execFileAsync("git", args, {
       cwd,
       encoding: "utf8",
       env: gitEnvironment(),
-      maxBuffer: 1024 * 1024,
+      maxBuffer: maxBufferBytes,
       signal,
       timeout: timeoutMs,
     });
@@ -634,6 +723,7 @@ export {
   ProjectNotFoundError,
   RepositorySyncError,
   createRepositoryManager,
+  inspectRepository,
   loadProjects,
   normalizeRepository,
   scopeId,

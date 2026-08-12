@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeCodexAccountId } from "./accounts.mjs";
 import { DeviceLoginError, createDeviceLoginManager } from "./device-login.mjs";
+import { RepositorySyncError, inspectRepository } from "./repositories.mjs";
 import { SessionStoreError } from "./sessions.mjs";
 import { SettingsError, createSettingsStore } from "./settings.mjs";
 
@@ -42,6 +43,7 @@ function createAdminRequestHandler({
   sessions,
   logins,
   settings,
+  inspectSource,
   token,
   verifyAccount,
   allowedHosts = [],
@@ -58,6 +60,7 @@ function createAdminRequestHandler({
     || !settings?.updateProject || !settings?.deleteProject) {
     throw new TypeError("admin settings store is required");
   }
+  if (typeof inspectSource !== "function") throw new TypeError("repository inspection is required");
   if (typeof verifyAccount !== "function") throw new TypeError("account verification is required");
   const expectedToken = token ? tokenDigest(token) : null;
   const acceptedHosts = new Set([...LOOPBACK_HOSTS, ...allowedHosts]);
@@ -85,6 +88,27 @@ function createAdminRequestHandler({
 
       if (request.method === "GET" && url.pathname === "/api/admin/settings") {
         return sendJson(response, 200, { ok: true, data: await settings.get() });
+      }
+      if (request.method === "POST" && url.pathname === "/api/admin/sources/inspect") {
+        requireMutation(request, host);
+        const body = await readJson(request);
+        try {
+          return sendJson(response, 200, {
+            ok: true,
+            data: await inspectSource({ url: body.url, branch: body.branch }),
+          });
+        } catch (error) {
+          if (!(error instanceof RepositorySyncError)) throw error;
+          const status = error.code === "REPOSITORY_CONFIG_INVALID"
+            ? 400
+            : error.code === "REPOSITORY_INSPECTION_BUSY" ? 409 : 502;
+          const message = status === 400
+            ? "Git 주소 또는 브랜치가 올바르지 않습니다."
+            : status === 409
+              ? "다른 Git 확인이 진행 중입니다."
+              : "Git 저장소를 확인할 수 없습니다.";
+          throw new AdminRequestError(status, message);
+        }
       }
       if (request.method === "PATCH" && url.pathname === "/api/admin/network") {
         requireMutation(request, host);
@@ -227,10 +251,21 @@ async function startAdminServer({
     dataDirectory,
     sessions,
   });
+  let inspectionActive = false;
+  const inspectSource = async ({ url, branch }) => {
+    if (inspectionActive) throw new RepositorySyncError("REPOSITORY_INSPECTION_BUSY");
+    inspectionActive = true;
+    try {
+      return await inspectRepository({ dataDirectory, url, branch });
+    } finally {
+      inspectionActive = false;
+    }
+  };
   const server = createServer(createAdminRequestHandler({
     sessions,
     logins,
     settings,
+    inspectSource,
     token: config.token,
     verifyAccount,
     allowedHosts: config.allowedHosts,
