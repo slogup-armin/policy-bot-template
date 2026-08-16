@@ -1,5 +1,7 @@
 # policy-bot-template
 
+> 이 `main` 브랜치는 Claude 구현이다. Codex SDK 구현은 [`codex/codex-sdk`](https://github.com/slogup-armin/policy-bot-template/tree/codex/codex-sdk) 브랜치에서 독립 운영한다.
+
 **문서(마크다운)만 있으면 근거·버전을 인용해 답하는 Teams/REST Q&A 봇을 바로 만드는 템플릿.**
 현대모비스 「모비」 봇에서 도메인 종속성을 걷어낸 재사용 스타터. 이 레포를 복사(또는 GitHub *Use this template*)해서 쓰세요.
 
