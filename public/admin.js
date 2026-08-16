@@ -5,15 +5,15 @@
   const PATH_RENDER_LIMIT = 500;
   const TURN_PAGE_SIZE = 50;
   const elements = Object.fromEntries([
-    "account-form", "account-id", "accounts", "add-guide-entry", "add-source", "admin-token",
+    "account-count", "account-form", "account-id", "accounts", "account-details", "account-summary", "add-guide-entry", "add-source", "admin-token",
     "apply-source-paths",
     "allowed-team-ids", "allowed-user-ids", "cancel-login", "cancel-project", "close-conversation",
     "close-login", "close-project", "close-source-picker", "connection-state", "conversation-count", "conversation-dialog",
-    "conversation-meta", "conversation-title", "conversations", "copy-code", "dashboard",
+    "conversation-meta", "conversation-summary-count", "conversation-title", "conversations", "copy-code", "dashboard",
     "device-account", "device-code", "device-link", "device-pending", "device-status", "guide-rows",
     "login-dialog", "login-form", "login-panel", "logout-button", "more-turns", "network-form",
     "new-project-button", "next-page", "ngrok-authtoken", "ngrok-domain", "ngrok-token-state",
-    "notice", "page-state", "previous-page", "project-dialog", "project-dialog-title",
+    "network-details", "network-summary", "notice", "page-state", "previous-page", "project-count", "project-dialog", "project-dialog-title",
     "project-account-connect", "project-account-id", "project-codex-account", "project-enabled",
     "project-endpoint-preview", "project-form", "project-name", "project-status", "projects",
     "reading-instructions", "refresh-button", "source-names", "source-path-filter", "source-paths",
@@ -94,7 +94,7 @@
       elements["logout-button"].hidden = !adminToken;
       elements["connection-state"].textContent = "연결됨";
       elements["connection-state"].classList.add("connected");
-      setNotice("운영 데이터에 연결했습니다.", "success");
+      setNotice("연결됨", "success");
     } catch (error) {
       if (generation !== authGeneration) {
         if (error.lockedByUnauthorized && !adminToken) setLoginError(error.message);
@@ -127,8 +127,11 @@
     elements["connection-state"].textContent = "잠김";
     elements["connection-state"].classList.remove("connected");
     elements.accounts.replaceChildren();
+    elements["account-count"].textContent = "0";
+    elements["account-summary"].textContent = "0개";
     elements.conversations.replaceChildren();
     elements["conversation-count"].textContent = "";
+    elements["conversation-summary-count"].textContent = "0";
     elements["page-state"].textContent = "";
     elements.notice.textContent = "";
     elements["conversation-title"].textContent = "";
@@ -136,6 +139,7 @@
     elements.turns.replaceChildren();
     settings = { network: {}, projects: [] };
     accounts = [];
+    elements["project-count"].textContent = "0";
     editingProjectId = null;
     editingProjectPasswordConfigured = false;
     elements.projects.replaceChildren();
@@ -181,10 +185,13 @@
     elements["ngrok-token-state"].textContent = settings.network?.ngrokAuthtokenConfigured
       ? "(저장됨)"
       : "(미설정)";
+    elements["network-summary"].textContent = settings.network?.ngrokDomain || "미설정";
+    elements["network-details"].open = !settings.network?.ngrokDomain;
+    elements["project-count"].textContent = String(settings.projects.length);
 
     if (!settings.projects.length) {
       const empty = element("p", "empty-state");
-      empty.textContent = "등록된 프로젝트가 없습니다.";
+      empty.textContent = "프로젝트를 추가하세요.";
       elements.projects.replaceChildren(empty);
       return;
     }
@@ -208,19 +215,19 @@
     header.append(identity, actions);
     card.append(header);
 
-    const credentials = document.createElement("p");
-    credentials.textContent = `Codex ${project.codexAccountId || "미지정"} · Teams ${project.teams.appId} · secret ${project.teams.passwordConfigured ? "저장됨" : "미설정"}`;
-    card.append(credentials);
+    const credentials = element("div", "project-meta");
+    credentials.append(
+      projectMeta("Codex", project.codexAccountId || "미지정"),
+      projectMeta("Teams", project.teams.appId || "미설정"),
+      projectMeta("Secret", project.teams.passwordConfigured ? "설정됨" : "필요"),
+    );
     if (project.messagingEndpoint) {
-      const endpoint = document.createElement("p");
-      endpoint.append("메시지 주소 ", Object.assign(document.createElement("code"), {
-        textContent: project.messagingEndpoint,
-      }));
-      card.append(endpoint);
+      credentials.append(projectMeta("주소", project.messagingEndpoint, true));
     }
+    card.append(credentials);
     if (project.restartRequired) {
       const restart = document.createElement("p");
-      restart.textContent = "저장값 적용을 위해 서버 재시작 필요";
+      restart.textContent = "재시작 필요";
       restart.className = "notice error";
       card.append(restart);
     }
@@ -299,7 +306,7 @@
     const name = elements["project-name"].value.trim() || "<프로젝트명>";
     const domain = settings.network?.ngrokDomain || "<ngrok-domain>";
     elements["project-endpoint-preview"].textContent =
-      `Teams endpoint: https://${domain}/api/messages/${name}`;
+      `주소: https://${domain}/api/messages/${name}`;
   }
 
   function appendSourceRow(source = {}) {
@@ -579,6 +586,9 @@
   }
 
   function renderAccounts(accounts) {
+    elements["account-count"].textContent = String(accounts.length);
+    elements["account-summary"].textContent = `${accounts.length}개`;
+    elements["account-details"].open = accounts.length === 0;
     const cards = accounts.map((account) => {
       const card = element("article", "account-card");
       const header = document.createElement("header");
@@ -589,7 +599,7 @@
       if (account.isDefault) badges.append(badge("기본", "default"));
       header.append(title, badges);
       const summary = document.createElement("p");
-      summary.textContent = `고정 대화 ${account.conversationCount}개`;
+      summary.textContent = `대화 ${account.conversationCount}개`;
       const actions = element("div", "account-actions");
       if (account.status === "reauth_required" && !account.isBound) {
         actions.append(actionButton("로그인 재시도", () => startLogin(account.id)));
@@ -758,7 +768,8 @@
       return row;
     });
     elements.conversations.replaceChildren(...rows);
-    elements["conversation-count"].textContent = `총 ${page.total}개`;
+    elements["conversation-count"].textContent = `${page.total}개`;
+    elements["conversation-summary-count"].textContent = String(page.total);
     conversationNextCursor = page.nextCursor;
     const currentPage = conversationCursorHistory.length + 1;
     const pageCount = Math.max(1, Math.ceil(page.total / page.limit));
@@ -929,6 +940,19 @@
     const span = element("span", `badge ${className}`);
     span.textContent = text;
     return span;
+  }
+
+  function projectMeta(label, value, code = false) {
+    const item = document.createElement("span");
+    const name = document.createElement("strong");
+    name.textContent = `${label} `;
+    item.append(name);
+    if (code) {
+      item.append(Object.assign(document.createElement("code"), { textContent: value }));
+    } else {
+      item.append(value);
+    }
+    return item;
   }
 
   function actionButton(text, handler, className = "") {
