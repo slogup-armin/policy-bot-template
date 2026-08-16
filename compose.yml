@@ -1,0 +1,42 @@
+services:
+  policy-bot:
+    build: .
+    image: policy-bot:0.1.0
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - .env
+    environment:
+      CODEX_HOME: /var/lib/policy-bot/codex
+      DATA_DIR: /var/lib/policy-bot/data
+      NODE_ENV: production
+      POLICY_BOT_CODEX_HOME: /var/lib/policy-bot/codex
+      POLICY_BOT_CODEX_ACCOUNT_ID: ${POLICY_BOT_CODEX_ACCOUNT_ID:-default}
+      POLICY_BOT_ADMIN_HOST: 0.0.0.0
+      POLICY_BOT_ADMIN_PORT: 5051
+      POLICY_BOT_ADMIN_TOKEN: ${POLICY_BOT_ADMIN_TOKEN:-}
+      PROJECTS_FILE: /app/config/projects.json
+      TEAMS_PORT: 3978
+    ports:
+      - "127.0.0.1:${POLICY_BOT_TEAMS_PORT:-3978}:3978"
+      - "${POLICY_BOT_ADMIN_BIND_ADDRESS:-127.0.0.1}:${POLICY_BOT_ADMIN_PORT:-5051}:5051"
+    volumes:
+      - type: bind
+        source: ./config
+        target: /app/config
+        read_only: true
+        bind:
+          create_host_path: false
+      - policy-bot-codex:/var/lib/policy-bot/codex
+      - policy-bot-data:/var/lib/policy-bot/data
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m,mode=1777
+    stop_grace_period: 130s
+
+volumes:
+  policy-bot-codex:
+  policy-bot-data:

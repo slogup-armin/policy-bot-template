@@ -1,8 +1,0 @@
-{
-  "botName": "정책 봇",
-  "shortDescription": "사내 문서 Q&A 봇. 근거 문서·섹션을 인용해 답변합니다.",
-  "registerPhrase": "알림채널등록",
-  "model": "claude-sonnet-5",
-  "knowledgeDir": "knowledge",
-  "instructionsPath": "instructions.md"
-}

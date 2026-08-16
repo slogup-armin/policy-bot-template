@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "projects": [
+    {
+      "service": "orders",
+      "env": "dev",
+      "policy": {
+        "url": "https://git.example.com/policy/orders-policy.git",
+        "branch": "main"
+      },
+      "repositories": [
+        {
+          "name": "backend",
+          "url": "https://git.example.com/orders/backend.git",
+          "branch": "main"
+        },
+        {
+          "name": "frontend",
+          "url": "https://git.example.com/orders/frontend.git",
+          "branch": "main"
+        }
+      ]
+    }
+  ]
+}

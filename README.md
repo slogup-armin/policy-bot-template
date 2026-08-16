@@ -1,88 +1,175 @@
-# policy-bot-template
+# Policy Bot
 
-> 이 `main` 브랜치는 Claude 구현이다. Codex SDK 구현은 [`codex/codex-sdk`](https://github.com/slogup-armin/policy-bot-template/tree/codex/codex-sdk) 브랜치에서 독립 운영한다.
+> 이 브랜치는 Codex SDK 구현인 `codex/codex-sdk`다. Claude 구현은 `main`에 있으며 두 장기 브랜치는 서로 merge하지 않는다.
 
-**문서(마크다운)만 있으면 근거·버전을 인용해 답하는 Teams/REST Q&A 봇을 바로 만드는 템플릿.**
-현대모비스 「모비」 봇에서 도메인 종속성을 걷어낸 재사용 스타터. 이 레포를 복사(또는 GitHub *Use this template*)해서 쓰세요.
+갱신일: 2026-08-16
+상태: 프로젝트별 Teams 봇·관리자 설정 구현 완료, 운영 검증 전이라 배포 금지
 
-## 무엇을 해주나
+## 목적
 
-- `knowledge/` 폴더의 마크다운을 **통째로 시스템 프롬프트에 넣고 프롬프트 캐싱**으로 저렴하게 답변 (RAG·벡터DB 불필요)
-- 답변마다 **근거 문서·버전 인용**, 문서에 없으면 "정의되지 않음"으로 답 (환각 억제)
-- **Teams 봇** (1:1·그룹챗·채널@멘션) + **REST API** (`/api/chat`) 동시 제공
-- 응답에 **토큰·예상비용(원화)** 포함
-- **문서 변경 자동 알림**: `git push` → 서버에서 `./deploy.sh` → 변경 요약을 지정 Teams 채널에 게시
-- 스레드 구독·알림채널을 **Redis에 영속**(재시작에도 유지)
+승인된 정책과 현재 backend·frontend 코드를 읽어 Teams 질문에 답하는 독립 서비스다. 정책 검토·수정·Push는 기존 `codex-error-analyzer`가 계속 소유한다.
 
-## 30초 커스터마이즈
+## 결정
 
-1. `knowledge/` 에 문서(.md) 넣기 (하위 폴더 재귀 스캔). 예시 파일은 삭제.
-2. `instructions.md` 의 구분선 아래 본문을 도메인에 맞게 수정 (봇 성격·규칙).
-3. `bot.config.json` 편집:
-   ```json
-   {
-     "botName": "우리팀 봇",
-     "shortDescription": "…",
-     "registerPhrase": "알림채널등록",
-     "model": "claude-sonnet-5",
-     "knowledgeDir": "knowledge",
-     "instructionsPath": "instructions.md"
-   }
-   ```
-   코드는 건드릴 필요 없음. 이 3가지가 도메인 종속의 전부.
+- 포크의 `main`은 Claude 템플릿, `codex/codex-sdk`는 이 구현의 독립 이력을 유지한다. 공통 수정은 검토 후 필요한 커밋만 수동 반영한다.
+- 정책·backend·frontend 원격 Git을 앱 전용 clone으로 관리한다. 다른 서비스의 working tree나 데이터 디렉터리를 공유하지 않는다.
+- Codex SDK thread ID를 대화별로 저장하고 다음 질문에서 재개한다. 프로세스가 계속 살아 있어야 하는 구조로 만들지 않는다.
+- Codex는 clone을 읽기만 한다. 정책 변경, commit, push, 코드 수정은 지원하지 않는다.
+- 저장소 commit이 하나라도 바뀌면 기존 thread를 폐기하고 새 thread를 시작한다.
+- 회사 공통 프로세스 안에서 프로젝트마다 Teams 앱·허용 대상·Git source·읽기 가이드를 분리한다.
+- 운영 설정과 secret은 `DATA_DIR/settings.json`, 대화와 실행 상태는 SQLite에 따로 저장한다.
+- 단일 프로세스와 로컬 SQLite를 사용한다. 여러 replica가 필요할 때만 PostgreSQL로 바꾼다.
 
-## 로컬 실행
+## 현재 구조
+
+```text
+policy-bot/
+├── config/
+│   └── projects.example.json
+├── bin/
+│   └── policy-bot-codex
+├── Dockerfile
+├── compose.yml
+├── .env.example
+├── README.md
+├── docs/
+│   ├── architecture.md
+│   ├── implementation-plan.md
+│   ├── multi-account-conversation-storage.md
+│   ├── project-settings.md
+│   └── operations.md
+├── public/
+│   ├── admin.html
+│   ├── admin.css
+│   └── admin.js
+├── src/
+│   ├── accounts.mjs
+│   ├── admin.mjs
+│   ├── device-login.mjs
+│   ├── server.mjs
+│   ├── teams.mjs
+│   ├── codex.mjs
+│   ├── repositories.mjs
+│   ├── settings.mjs
+│   └── sessions.mjs
+├── test/
+│   ├── admin.test.mjs
+│   ├── bot.test.mjs
+│   ├── repositories.test.mjs
+│   └── teams.test.mjs
+├── package-lock.json
+└── package.json
+```
+
+Teams 연결은 `@microsoft/teams.apps` 2.0.14를 사용한다. 활성 프로젝트마다 별도 Teams 앱 자격 증명과 `/api/messages/<project-name>` endpoint를 만들고 HTTP adapter 하나를 공유한다. 모든 프로젝트는 회사 공통 ngrok domain과 tunnel 하나를 사용한다. 각 봇은 single-tenant, 사용자·팀 allowlist, DM과 명시적 bot mention, 영속 중복 제거, 처리 중 3건 상한을 적용한다. webhook에는 먼저 typing을 반환하고 답변은 proactive message로 전송한다.
+
+## Teams 실행과 최초 설정
+
+Node.js 22.13 이상과 Bot 전용 Codex CLI 홈이 필요하다.
 
 ```bash
-cp bot/.env.example bot/.env     # 값 채우기 (아래 표)
-cp .env.example .env             # ngrok 값 채우기
-docker compose up -d --build
-curl http://localhost:5050/health
-curl -X POST http://localhost:5050/api/chat -H "content-type: application/json" \
-  -d '{"message":"<문서에 있는 내용 질문>"}'
+npm ci
+cp .env.example .env
+# .env의 POLICY_BOT_CODEX_HOME을 개인 Codex 홈과 다른 절대 경로로 수정
+npm run start:teams
 ```
 
-| 파일 | 키 | 얻는 곳 |
-|---|---|---|
-| `bot/.env` | `ANTHROPIC_API_KEY` | platform.claude.com → API Keys |
-| | `TEAMS_APP_ID` / `_PASSWORD` / `_TENANT_ID` | 아래 Teams 등록 |
-| | `NOTIFY_SECRET` | `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"` |
-| `.env` | `NGROK_AUTHTOKEN` / `NGROK_DOMAIN` | dashboard.ngrok.com |
+설정이 없으면 Teams listener는 setup mode로 시작하고 `/health`가 `{ "ok": true, "configured": false }`를 반환한다. `http://127.0.0.1:5051/admin`에서 다음 순서로 설정한다.
 
-> `.env` 두 개는 `.gitignore`로 제외됨. **절대 커밋 금지.**
+1. 회사 공통 ngrok domain과 authtoken을 저장한다.
+2. Codex 계정에서 새 ID로 device login을 완료한다.
+3. URL-safe 프로젝트명과 이 봇 전용 Codex 계정을 선택하고 Teams Application(client) ID·client secret 값·Tenant ID, 사용자·Team allowlist를 입력한다.
+4. 정책·backend·frontend Git source를 필요한 개수만큼 추가한다.
+5. 각 source의 `Git 확인`을 눌러 tracked 파일·폴더를 다중 선택하고 읽는 조건·메모를 적는다.
+6. 프로젝트를 저장하고 프로세스를 재시작한 뒤 표시된 endpoint를 해당 Teams 앱에 등록한다.
 
-## Teams 등록 (핵심 함정 2가지 — 실측)
+프로젝트명은 소문자 영문·숫자·하이픈만 허용하며 그대로 `/api/messages/<프로젝트명>`에 연결된다. 생성 후에는 바꿀 수 없다. 활성 프로젝트는 Teams 자격 증명 세 값, allowlist 하나 이상, 이름이 `policy`이고 역할이 `policy`인 source, 코드 source 하나 이상이 필요하다. 프로젝트명, Teams app ID, endpoint와 활성 `service/env` scope는 중복될 수 없다. 변경값은 재시작 후 적용된다.
 
-전체 절차는 처음 띄우는 사람용 프롬프트 `docs/KICKOFF_PROMPT.md` 참고. 반드시 지켜야 할 것:
+설정과 secret은 mode `0600`의 `DATA_DIR/settings.json`에 저장되며 관리자 조회 API는 secret을 반환하지 않는다. 기존 `PROJECTS_FILE`과 Teams 환경변수는 설정 파일이 아직 없을 때만 한 번 가져온다. `config/projects.example.json`은 이 이전 경로와 localhost REST 개발용 예시다.
 
-1. **단일 테넌트 인증.** 개발자 포털 봇은 단일 테넌트로 동작 → `appType:"SingleTenant"` + `TEAMS_APP_TENANT_ID` 필수. (멀티테넌트로 두면 응답 발신 401)
-2. **매니페스트 변경 시 버전 올려 재게시** → 관리자 승인. 팀 설치본은 제거 후 재추가로 강제 갱신.
+`NGROK_DOMAIN`은 Teams endpoint 표시에 사용한다. `NGROK_AUTHTOKEN`도 저장하지만 현재 앱이 ngrok tunnel을 자동 시작하지는 않는다. ngrok은 외부 프로세스나 별도 컨테이너로 실행해야 한다. 상세 계약은 [프로젝트별 관리자 설정](docs/project-settings.md)을 따른다.
 
-> 봇은 **1:1 DM과 @멘션한 메시지에만** 답한다. 채널·그룹챗의 멘션 없는 대화(RSC)는 채널 전파가 불안정해서 이 템플릿에선 지원하지 않는다.
-
-## 운영
+관리자 토큰은 선택 사항이다. 비워두면 허용된 Host의 누구나 프로젝트·계정·대화 원문을 관리할 수 있다. 기본은 loopback만 허용한다. 내부망에 공개할 때는 `POLICY_BOT_ADMIN_HOST=0.0.0.0`, `POLICY_BOT_ADMIN_ALLOWED_HOSTS`, Compose의 `POLICY_BOT_ADMIN_BIND_ADDRESS`를 명시한다. 인증이 필요하면 32바이트 이상 token을 설정한다.
 
 ```bash
-./deploy.sh   # git pull → 문서 변경 요약 → 재빌드 → 알림 채널 게시
-```
-- 알림 채널 지정(1회): 대상 채널에서 `@<봇> <registerPhrase>` → 등록.
-- ⚠️ `git reset --hard` 직접 사용 금지 — gitignore된 `bot/.env`(시크릿)가 날아갈 수 있음. 배포는 `deploy.sh`만.
-
-## 구조
-
-```
-bot.config.json        ← 도메인 설정 (이것만 바꾸면 됨)
-knowledge/             ← 근거 문서 (.md, 재귀 스캔)
-instructions.md        ← 봇 지침 (구분선 아래가 시스템 프롬프트)
-bot/
-  config.js            - bot.config.json 로더
-  claude-chat.js       - Claude 호출 + 문서 로딩 + 캐싱 + 비용
-  teams-bot.js         - Teams 어댑터 + 프로액티브 알림
-  server.js            - /health /api/chat /api/webhooks/teams /api/notify
-Dockerfile / docker-compose.yml / deploy.sh
-docs/KICKOFF_PROMPT.md ← 처음 띄우는 사람이 Claude에 붙여넣는 안내 프롬프트
+openssl rand -hex 32
+# 출력값을 POLICY_BOT_ADMIN_TOKEN에 저장
 ```
 
-## 안 하는 게 나은 것 (YAGNI)
+최초 기본 Codex 계정 bootstrap은 아직 수동이다.
 
-- **RAG/벡터DB**: 문서가 수천 페이지로 커지기 전엔 오버엔지니어링. 검색 실패 오류만 생긴다.
+```bash
+codex_root=/absolute/path/to/policy-bot-codex-home
+mkdir -p "$codex_root"
+chmod 700 "$codex_root"
+env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" codex --config 'cli_auth_credentials_store="file"' login
+env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" codex --config 'cli_auth_credentials_store="file"' login status
+```
+
+`POLICY_BOT_CODEX_ACCOUNT_ID`는 새 SQLite의 최초 기본 계정만 정하며 localhost REST와 기존 설정 이전에 사용한다. Teams 봇은 관리자 화면에서 프로젝트에 선택한 계정만 사용하고 다른 계정으로 자동 전환하지 않는다. 프로젝트 계정 변경 후 기존 Teams 대화는 계정 불일치로 실패하므로 새 대화를 시작한다.
+
+첫 질문에서 `data/scopes/<scope-hash>` 아래 source를 clone한다. 이후 질문은 모든 `fetch`와 `pull --ff-only`가 성공한 commit basis로만 답한다. 선택 경로는 Codex 탐색 우선순위이지 접근 제한은 아니다. Codex는 해당 프로젝트의 clone 전체를 읽을 수 있다. 선택 경로 또는 지침이 바뀌면 context hash가 바뀌어 새 thread를 시작한다.
+
+계정·대화·질문·답변·실행·Teams 전달 상태는 SQLite schema v4의 `data/sessions.sqlite`에 저장된다. Teams event key에는 프로젝트명, tenant, conversation, activity ID가 포함되며 이전 key도 중복 판정에 사용한다. Teams 전송 성공 후 상태 저장 전에 중단되면 `pending`이 남고 자동 재전송하지 않는다.
+
+`SIGTERM`·`SIGINT`를 받으면 health가 503으로 바뀌고 새 질문을 중단한다. 진행 중 Git·Codex·device login 작업을 abort한 뒤 Teams와 관리자 listener를 종료한다.
+
+## localhost REST 개발 실행
+
+```bash
+cp config/projects.example.json config/projects.json
+# Git URL과 branch 수정
+npm start
+```
+
+REST 서버는 `127.0.0.1:5050`에만 바인딩된다. 이 경로는 관리자 `settings.json`이 아니라 `PROJECTS_FILE`을 읽는다.
+
+```bash
+curl http://127.0.0.1:5050/health
+curl -X POST http://127.0.0.1:5050/api/chat \
+  -H 'content-type: application/json' \
+  -d '{"service":"orders","env":"dev","conversationId":"local-test","message":"이 정책의 근거를 알려줘"}'
+```
+
+## 배포 상태
+
+현재 배포 금지다. macOS에서는 실제 Codex sandbox preflight가 통과했지만 Docker/Linux의 bubblewrap·user namespace 동작과 image build를 검증하지 못했다. private Git 인증과 Codex 로그인 자동 bootstrap은 완료되지 않았다. 실제 private 저장소, Codex, Teams 요청 서명·응답을 잇는 E2E는 실행하지 않았다.
+
+`compose.yml`은 비-root, read-only root filesystem, capability 제거, 별도 data·Codex volume, localhost port, health check, 130초 종료 유예를 정의한다. 현재는 다음 정적 검증까지만 허용한다.
+
+```bash
+docker compose config
+```
+
+## 검증
+
+```bash
+npm test
+```
+
+2026-08-16 기준 67개 테스트가 통과한다.
+
+## 문서
+
+- [아키텍처](docs/architecture.md)
+- [프로젝트별 관리자 설정](docs/project-settings.md)
+- [구현 계획](docs/implementation-plan.md)
+- [다계정과 대화 저장 플로우](docs/multi-account-conversation-storage.md)
+- [운영 기준](docs/operations.md)
+
+## 기존 시스템과의 경계
+
+| 기능 | 소유 서비스 |
+| --- | --- |
+| 정책 검토·편집·승인·Push | `codex-error-analyzer` |
+| 정책·코드 기반 질의응답 | `policy-bot` |
+| 원격 Git | 두 서비스가 공유하는 단일 원본 |
+| 로컬 clone·세션·자격 증명 | 서비스별로 분리 |
+
+기존 `codex-error-analyzer`의 `src/planning/repository-service.mjs`는 앱 전용 clone 패턴, `src/integrations/codex.mjs`는 Codex 실행·환경 격리·관측성의 참고 구현이다. 코드를 패키지처럼 직접 import하지 않는다.
+
+## 외부 근거
+
+- [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk.md): 서버에서 thread 시작·연속 실행·thread ID 재개 지원
+- [Codex app-server](https://learn.chatgpt.com/docs/app-server.md): 웹 device-code 로그인과 계정 상태 확인에 구조화 RPC 사용
+- [Codex MCP server](https://learn.chatgpt.com/docs/mcp-server.md): Agents SDK가 필요한 복합 오케스트레이션 대안. 첫 버전에는 사용하지 않는다.

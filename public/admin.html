@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Policy Bot 운영실</title>
+  <link rel="stylesheet" href="/admin/admin.css">
+  <script src="/admin/admin.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">Policy Bot</p>
+      <h1>운영실</h1>
+    </div>
+    <div class="session-actions">
+      <span id="connection-state" class="connection-state">잠김</span>
+      <button id="logout-button" class="quiet-button" type="button" hidden>잠그기</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="login-panel" class="login-panel" aria-labelledby="login-title">
+      <div>
+        <p class="eyebrow">관리자 인증</p>
+        <h2 id="login-title">운영 토큰을 입력하세요</h2>
+        <p>토큰은 이 탭의 메모리에만 머물며 브라우저 저장소에 남기지 않습니다.</p>
+      </div>
+      <form id="login-form">
+        <label for="admin-token">관리자 토큰</label>
+        <div class="input-row">
+          <input id="admin-token" name="token" type="password" minlength="32" autocomplete="off" required>
+          <button type="submit">운영실 열기</button>
+        </div>
+      </form>
+    </section>
+
+    <div id="dashboard" hidden>
+      <section class="hero" aria-labelledby="hero-title">
+        <div>
+          <p class="eyebrow">대화와 계정 상태</p>
+          <h2 id="hero-title">고정은 유지하고, 변경은 명시적으로</h2>
+          <p>기본 계정 변경은 새 대화에만 적용됩니다. 기존 대화는 처음 연결된 계정을 계속 사용합니다.</p>
+        </div>
+        <button id="refresh-button" class="quiet-button" type="button">새로고침</button>
+      </section>
+
+      <p id="notice" class="notice" role="status" aria-live="polite"></p>
+
+      <section class="panel" aria-labelledby="settings-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">프로젝트 설정</p>
+            <h2 id="settings-title">Teams 봇</h2>
+          </div>
+          <button id="new-project-button" type="button">프로젝트 추가</button>
+        </div>
+
+        <form id="network-form" class="network-form">
+          <p class="network-note">모든 프로젝트가 이 ngrok 하나를 공유하고 프로젝트명으로 URL path가 자동 생성됩니다.</p>
+          <div>
+            <label for="ngrok-domain">ngrok 도메인</label>
+            <input id="ngrok-domain" name="ngrokDomain" placeholder="bot.example.ngrok.app">
+          </div>
+          <div>
+            <label for="ngrok-authtoken">ngrok authtoken <span id="ngrok-token-state" class="field-state"></span></label>
+            <input id="ngrok-authtoken" name="ngrokAuthtoken" type="password" autocomplete="new-password" placeholder="비워두면 기존 값 유지">
+          </div>
+          <button type="submit">네트워크 저장</button>
+        </form>
+
+        <div id="projects" class="project-grid" aria-live="polite"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="accounts-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Codex</p>
+            <h2 id="accounts-title">계정</h2>
+          </div>
+          <form id="account-form" class="account-form">
+            <label class="sr-only" for="account-id">새 계정 ID</label>
+            <input id="account-id" name="accountId" placeholder="예: policy-team-b" pattern="[a-z0-9][a-z0-9._-]{0,63}" required>
+            <button type="submit">새 계정 연결</button>
+          </form>
+        </div>
+        <div id="accounts" class="account-grid" aria-live="polite"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="conversations-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Teams 기록</p>
+            <h2 id="conversations-title">대화</h2>
+          </div>
+          <span id="conversation-count" class="count"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>대화</th>
+                <th>범위</th>
+                <th>계정</th>
+                <th>최근 상태</th>
+                <th>수정</th>
+                <th><span class="sr-only">작업</span></th>
+              </tr>
+            </thead>
+            <tbody id="conversations"></tbody>
+          </table>
+        </div>
+        <div class="pagination">
+          <button id="previous-page" class="quiet-button" type="button">이전</button>
+          <span id="page-state"></span>
+          <button id="next-page" class="quiet-button" type="button">다음</button>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="login-dialog" aria-labelledby="device-title">
+    <div class="dialog-heading">
+      <div>
+        <p class="eyebrow">Device login</p>
+        <h2 id="device-title">Codex 계정 연결</h2>
+      </div>
+      <button id="close-login" class="icon-button" type="button" aria-label="닫기">×</button>
+    </div>
+    <p id="device-account" class="muted"></p>
+    <div id="device-pending">
+      <p>아래 페이지를 열고 일회용 코드를 입력하세요.</p>
+      <div class="device-code-row">
+        <code id="device-code"></code>
+        <button id="copy-code" class="quiet-button" type="button">복사</button>
+      </div>
+      <a id="device-link" class="primary-link" target="_blank" rel="noopener noreferrer">인증 페이지 열기</a>
+    </div>
+    <p id="device-status" class="notice" role="status" aria-live="polite"></p>
+    <div class="dialog-actions">
+      <button id="cancel-login" class="danger-button" type="button">로그인 취소</button>
+    </div>
+  </dialog>
+
+  <dialog id="conversation-dialog" class="conversation-dialog" aria-labelledby="conversation-title">
+    <div class="dialog-heading">
+      <div>
+        <p class="eyebrow">대화 상세</p>
+        <h2 id="conversation-title"></h2>
+      </div>
+      <button id="close-conversation" class="icon-button" type="button" aria-label="닫기">×</button>
+    </div>
+    <dl id="conversation-meta" class="metadata"></dl>
+    <div id="turns" class="turns"></div>
+    <button id="more-turns" class="quiet-button" type="button" hidden>이전 기록 더 보기</button>
+  </dialog>
+
+  <dialog id="project-dialog" class="project-dialog" aria-labelledby="project-dialog-title">
+    <div class="dialog-heading">
+      <div>
+        <p class="eyebrow">프로젝트 설정</p>
+        <h2 id="project-dialog-title">프로젝트 추가</h2>
+      </div>
+      <button id="close-project" class="icon-button" type="button" aria-label="닫기">×</button>
+    </div>
+    <form id="project-form">
+      <fieldset>
+        <legend>기본 정보</legend>
+        <div class="form-grid">
+          <div class="wide-field">
+            <label for="project-name">프로젝트명 · URL path</label>
+            <input id="project-name" name="name" pattern="[a-z0-9][a-z0-9-]{0,62}" maxlength="63" placeholder="orders" required>
+            <small class="field-hint">소문자 영문·숫자·하이픈만 사용합니다. 생성 후 이름은 바꿀 수 없습니다.</small>
+            <output id="project-endpoint-preview" class="endpoint-preview" aria-live="polite"></output>
+          </div>
+        </div>
+        <label class="check-row"><input id="project-enabled" name="enabled" type="checkbox" checked> 봇 활성화</label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Codex 계정</legend>
+        <label for="project-codex-account">이 봇이 사용할 계정</label>
+        <select id="project-codex-account" name="codexAccountId"></select>
+        <small class="field-hint">다른 계정으로 자동 전환하지 않습니다. 계정 변경 후 기존 대화는 새로 시작하세요.</small>
+        <div class="input-row">
+          <label class="sr-only" for="project-account-id">새 Codex 계정 ID</label>
+          <input id="project-account-id" placeholder="새 계정 ID" pattern="[a-z0-9][a-z0-9._-]{0,63}">
+          <button id="project-account-connect" class="quiet-button" type="button">새 계정 연결</button>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Teams 봇</legend>
+        <div class="form-grid">
+          <div>
+            <label for="teams-app-id">Application (client) ID</label>
+            <input id="teams-app-id" name="appId" autocomplete="off" required>
+          </div>
+          <div>
+            <label for="teams-tenant-id">Tenant ID</label>
+            <input id="teams-tenant-id" name="tenantId" autocomplete="off" required>
+          </div>
+          <div class="wide-field">
+            <label for="teams-password">Client secret 값 <span id="teams-password-state" class="field-state"></span></label>
+            <input id="teams-password" name="password" type="password" autocomplete="new-password" placeholder="비워두면 기존 값 유지">
+          </div>
+          <div>
+            <label for="allowed-user-ids">허용 사용자 ID</label>
+            <textarea id="allowed-user-ids" name="allowedUserIds" rows="3" placeholder="한 줄에 하나 · 활성화 시 사용자/Team 중 하나 이상"></textarea>
+          </div>
+          <div>
+            <label for="allowed-team-ids">허용 Team ID</label>
+            <textarea id="allowed-team-ids" name="allowedTeamIds" rows="3" placeholder="한 줄에 하나 · 활성화 시 사용자/Team 중 하나 이상"></textarea>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Git 소스</legend>
+        <div class="fieldset-heading row-actions">
+          <button id="add-source" class="quiet-button small-button" type="button">소스 추가</button>
+        </div>
+        <div id="source-rows" class="repeating-rows"></div>
+      </fieldset>
+
+      <fieldset>
+        <legend>읽기 가이드</legend>
+        <label for="reading-instructions">공통 지침</label>
+        <textarea id="reading-instructions" name="instructions" rows="4" placeholder="정책과 코드가 충돌하면 어떤 근거를 우선할지 적으세요."></textarea>
+        <div class="fieldset-heading subheading">
+          <strong>선택 경로</strong>
+          <button id="add-guide-entry" class="quiet-button small-button" type="button">경로 추가</button>
+        </div>
+        <datalist id="source-names"></datalist>
+        <div id="guide-rows" class="repeating-rows"></div>
+      </fieldset>
+
+      <p id="project-status" class="notice" role="status" aria-live="polite"></p>
+      <div class="dialog-actions">
+        <button id="cancel-project" class="quiet-button" type="button">취소</button>
+        <button type="submit">저장</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="source-picker-dialog" class="source-picker-dialog" aria-labelledby="source-picker-title">
+    <div class="dialog-heading">
+      <div>
+        <p class="eyebrow">Git tracked 경로</p>
+        <h2 id="source-picker-title">읽을 파일·폴더 선택</h2>
+      </div>
+      <button id="close-source-picker" class="icon-button" type="button" aria-label="닫기">×</button>
+    </div>
+    <p id="source-picker-meta" class="muted"></p>
+    <label for="source-path-filter">경로 검색</label>
+    <input id="source-path-filter" type="search" autocomplete="off" placeholder="예: docs 또는 src/main">
+    <div id="source-paths" class="source-paths" aria-live="polite"></div>
+    <div class="dialog-actions">
+      <button id="apply-source-paths" type="button">선택 반영</button>
+    </div>
+  </dialog>
+</body>
+</html>
