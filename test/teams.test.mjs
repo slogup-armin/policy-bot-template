@@ -304,6 +304,7 @@ test("프로젝트별 Teams 자격증명과 endpoint를 별도 App에 연결한�
   await bots[1].handler.waitForIdle();
   assert.equal(qaCalls[0].service, "billing");
   assert.equal(qaCalls[0].env, "default");
+  assert.equal(qaCalls[0].accountId, "codex-billing");
   assert.equal(qaCalls[0].eventKey,
     teamsEventKey(TENANT_ID, "conversation-1", "100", "billing"));
   assert.equal(qaCalls[0].previousEventKey,
@@ -378,6 +379,7 @@ function teamsProject(id, teamsOverrides = {}) {
   return {
     id,
     enabled: true,
+    codexAccountId: `codex-${id}`,
     scope: { service: id, env: "default" },
     messagingPath: `/api/messages/${id}`,
     teams: {

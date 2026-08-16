@@ -179,6 +179,18 @@
       </fieldset>
 
       <fieldset>
+        <legend>Codex 계정</legend>
+        <label for="project-codex-account">이 봇이 사용할 계정</label>
+        <select id="project-codex-account" name="codexAccountId"></select>
+        <small class="field-hint">다른 계정으로 자동 전환하지 않습니다. 계정 변경 후 기존 대화는 새로 시작하세요.</small>
+        <div class="input-row">
+          <label class="sr-only" for="project-account-id">새 Codex 계정 ID</label>
+          <input id="project-account-id" placeholder="새 계정 ID" pattern="[a-z0-9][a-z0-9._-]{0,63}">
+          <button id="project-account-connect" class="quiet-button" type="button">새 계정 연결</button>
+        </div>
+      </fieldset>
+
+      <fieldset>
         <legend>Teams 봇</legend>
         <div class="form-grid">
           <div>

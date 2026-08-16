@@ -1,6 +1,6 @@
 # Policy Bot 구현 계획
 
-갱신일: 2026-08-12
+갱신일: 2026-08-16
 관련 문서: [아키텍처](architecture.md), [프로젝트별 관리자 설정](project-settings.md), [운영 기준](operations.md), [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)
 
 ## 성공 기준
@@ -186,7 +186,7 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 
 ## 6단계: 프로젝트별 봇과 관리자 설정
 
-상태: 2026-08-12 구현 완료, 실제 private Git·Teams E2E 미실행
+상태: 2026-08-16 구현 완료, 실제 private Git·Teams E2E 미실행
 
 상세 계약: [프로젝트별 관리자 설정](project-settings.md)
 
@@ -195,6 +195,7 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 - `DATA_DIR/settings.json` 원자 저장, secret 마스킹, 기존 정적 설정 최초 1회 이전
 - 프로젝트 CRUD와 회사 공통 ngrok 값 입력
 - 프로젝트별 Teams App 자격 증명·allowlist·고유 messaging endpoint
+- 프로젝트별 Codex 계정 선택과 무자동 전환
 - 여러 Teams App의 route 등록과 HTTP adapter 단일 lifecycle
 - 정책·backend·frontend source N개와 구조화된 읽기 가이드
 - 임시 shallow clone 기반 Git 확인과 tracked 파일·폴더 다중 선택
@@ -204,7 +205,7 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 
 2026-08-12 검증 결과:
 
-- `npm test`: 전체 65개 통과
+- `npm test`: 전체 67개 통과
 - 설정 파일 권한·원자 저장·secret 보존/삭제·공개 응답 마스킹 확인
 - 프로젝트별 Teams credential·tenant·endpoint·scope 분리와 공유 adapter 1회 시작/종료 확인
 - 기존 프로젝트 파일·Teams 환경의 최초 이전과 기존 `/api/messages`, `service/env` 보존 확인

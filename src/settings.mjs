@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
+import { normalizeCodexAccountId } from "./accounts.mjs";
 import { normalizeRepository } from "./repositories.mjs";
 
 const SETTINGS_VERSION = 1;
@@ -172,11 +173,17 @@ function normalizeProject(value) {
     throw new SettingsError("INVALID", "project enabled must be boolean");
   }
   const teams = normalizeTeams(value.teams);
+  const codexAccountId = value.codexAccountId === undefined
+    ? "default"
+    : optionalAccountId(value.codexAccountId);
   const scope = normalizeScope(value.scope, id);
   const messagingPath = normalizeMessagingPath(value.messagingPath, id);
   const sources = normalizeSources(value.sources);
   const readingGuide = normalizeReadingGuide(value.readingGuide, sources);
   if (value.enabled) {
+    if (!codexAccountId) {
+      throw new SettingsError("INVALID", "enabled project requires a Codex account");
+    }
     if (!teams.appId || !teams.password || !teams.tenantId) {
       throw new SettingsError("INVALID", "enabled project requires Teams credentials");
     }
@@ -188,7 +195,26 @@ function normalizeProject(value) {
       throw new SettingsError("INVALID", "enabled project requires policy and code sources");
     }
   }
-  return { id, name, enabled: value.enabled, scope, messagingPath, teams, sources, readingGuide };
+  return {
+    id,
+    name,
+    enabled: value.enabled,
+    codexAccountId,
+    scope,
+    messagingPath,
+    teams,
+    sources,
+    readingGuide,
+  };
+}
+
+function optionalAccountId(value) {
+  if (value === undefined || value === null || String(value).trim() === "") return "";
+  try {
+    return normalizeCodexAccountId(value);
+  } catch {
+    throw new SettingsError("INVALID", "Codex account ID is invalid");
+  }
 }
 
 function normalizeMessagingPath(value, projectId) {
@@ -272,6 +298,7 @@ function settingsProjects(value) {
     .map((project) => {
       const policy = project.sources.find(({ name }) => name === "policy");
       return {
+        codexAccountId: project.codexAccountId,
         service: project.scope.service,
         env: project.scope.env,
         policy: { url: policy.url, branch: policy.branch },
@@ -332,6 +359,7 @@ function settingsFromLegacyProjects(projects, source = {}) {
       name: id,
       enabled: selected && Boolean(appId && password && tenantId
         && (allowedUserIds.length || allowedTeamIds.length)),
+      codexAccountId: firstValue(source.POLICY_BOT_CODEX_ACCOUNT_ID) || "default",
       scope: { service: project.service, env: project.env },
       messagingPath: selected ? "/api/messages" : `/api/messages/${id}`,
       teams,

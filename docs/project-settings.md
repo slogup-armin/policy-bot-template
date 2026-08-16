@@ -1,6 +1,6 @@
 # 프로젝트별 관리자 설정
 
-갱신일: 2026-08-12
+갱신일: 2026-08-16
 상태: 구현 완료, 실제 private Git·Teams E2E 전
 
 관련 문서: [README](../README.md), [아키텍처](architecture.md), [운영 기준](operations.md)
@@ -19,6 +19,7 @@
 - `TEAMS_ALLOWED_USERS`, `TEAMS_ALLOWED_TEAMS`
 - `TEAMS_SERVICE`, `TEAMS_ENV`
 - `NGROK_DOMAIN`, `NGROK_AUTHTOKEN`
+- `POLICY_BOT_CODEX_ACCOUNT_ID` 또는 기본값 `default`
 
 기존 `service/env`와 단일 `/api/messages` endpoint는 이전 시 유지한다. 이미 `settings.json`이 있으면 환경변수로 덮어쓰지 않는다.
 
@@ -48,6 +49,7 @@ ngrok domain·authtoken·tunnel은 회사 공통 하나다. 각 Teams 앱은 같
 | 구역 | 필드 | 규칙 |
 | --- | --- | --- |
 | 기본 | 프로젝트명 | 소문자 영문·숫자·하이픈, endpoint와 기본 `service`에 사용 |
+| Codex | 계정 | device login을 완료한 프로젝트 전용 계정 ID, 활성화 시 필수 |
 | Teams | Application(client) ID | Entra 애플리케이션 UUID |
 | Teams | Client secret 값 | secret ID가 아닌 생성 시 표시된 값 |
 | Teams | Tenant ID | single tenant UUID |
@@ -81,12 +83,13 @@ ngrok domain·authtoken·tunnel은 회사 공통 하나다. 각 Teams 앱은 같
 
 활성 프로젝트마다 Teams SDK `App` 하나를 만들고 다음 값을 명시한다.
 
+- 프로젝트에 선택한 Codex 계정
 - 프로젝트의 App ID, client secret, Tenant ID
 - 프로젝트명으로 만든 `/api/messages/<project-name>`
 - 프로젝트의 사용자·Team allowlist
 - 프로젝트의 `service/env` scope
 
-모든 App은 회사 공통 ngrok tunnel, HTTP adapter와 port 하나를 공유한다. 같은 Teams activity가 다른 프로젝트 endpoint로 들어와도 event key에 프로젝트명이 포함되어 서로 충돌하지 않는다.
+모든 App은 회사 공통 ngrok tunnel, HTTP adapter와 port 하나를 공유한다. 같은 Teams activity가 다른 프로젝트 endpoint로 들어와도 event key에 프로젝트명이 포함되어 서로 충돌하지 않는다. 신규 대화는 프로젝트 계정에 고정되며 해당 계정이 준비되지 않았거나 기존 대화의 고정 계정과 다르면 다른 계정으로 넘기지 않고 실패한다. 프로젝트 계정을 바꾼 뒤에는 새 Teams 대화를 시작한다.
 
 설정된 프로젝트가 없으면 setup mode와 health 200으로 관리자 설정을 기다린다. 프로젝트가 있지만 Codex preflight가 실패하면 repair mode와 health 503으로 Teams 봇을 열지 않는다.
 

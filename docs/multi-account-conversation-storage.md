@@ -1,6 +1,6 @@
 # 다계정과 대화 저장 플로우
 
-갱신일: 2026-08-12
+갱신일: 2026-08-16
 
 상태: 관리자 웹 MVP까지 구현 완료
 
@@ -35,7 +35,7 @@ Teams 대화마다 Codex 계정과 thread를 고정하고 질문·답변·실행
 | Teams 사용자 | 허용된 대화에서 질문하고 답변 수신 | 기존 tenant·사용자·팀 allowlist 통과 |
 | 관리자 | 프로젝트·계정 관리, 대화 기록 조회 | 허용된 내부 Host, 설정 시 bearer token 통과 |
 
-신규 대화는 관리자가 지정한 기본 `ready` 계정에 고정한다. 기존 대화는 저장된 계정을 사용한다. 자동 부하 분산과 다른 계정으로의 자동 failover는 실제 한도 문제가 확인될 때까지 넣지 않는다.
+Teams 신규 대화는 프로젝트에 지정한 `ready` 계정에 고정한다. localhost REST는 기본 계정을 사용한다. 기존 대화는 저장된 계정과 프로젝트 지정 계정이 같을 때만 이어간다. 자동 부하 분산과 다른 계정으로의 자동 failover는 넣지 않는다.
 
 ## 3. 전체 플로우 초안
 
@@ -44,10 +44,11 @@ flowchart TD
   T["인증된 Teams 메시지"] --> D{"SQLite event claim 존재?"}
   D -->|예| X["중복 응답 없이 종료"]
   D -->|아니오| C{"기존 대화인가?"}
-  C -->|아니오| A["기본 ready 계정 고정"]
-  C -->|예| P["저장된 계정 사용"]
+  C -->|아니오| A["프로젝트의 ready 계정 고정"]
+  C -->|예| P{"저장 계정과 프로젝트 계정 동일?"}
+  P -->|아니오| F["실패, 새 대화 필요"]
+  P -->|예| Q
   A --> Q["질문·event claim·pending 저장"]
-  P --> Q
   Q --> G["저장소 동기화와 basis 생성"]
   G --> R["고정 계정의 CODEX_HOME과 thread로 실행"]
   R --> S["답변 또는 실패 상태 저장"]
@@ -63,7 +64,7 @@ flowchart TD
 
 Codex 실행 후 Teams 전송 결과는 `delivered` 또는 `delivery_failed`로 저장한다. Teams API는 exact-once를 보장하지 않는다. 전송 성공 후 상태 저장 전에 중단되면 `pending`이 남고 자동 재전송하지 않는다. 자동 retry와 관리자 수동 resend는 후속 범위다.
 
-계정 변경은 신규 대화에만 적용한다. 기존 대화를 다른 계정으로 옮겨야 한다면 기존 Codex thread를 재개하지 않고 새 thread를 시작하며 회전 사실을 남긴다.
+프로젝트 계정 변경은 새 Teams 대화에만 적용한다. 기존 대화를 자동 이전하지 않으며 사용자는 새 대화를 시작해야 한다.
 
 ## 4. 상태 전이 초안
 
@@ -123,7 +124,7 @@ v3 DB는 기존 row를 검증한 뒤 `teams_events`만 추가하는 transaction�
 
 - `src/sessions.mjs`는 계정 ID·상태·기본값, 대화별 고정 계정, 질문·답변·실행 상태, 당시 thread ID·basis, 현재 세션 매핑과 Teams event·전달 상태를 저장한다. v3만 v4로 이관하고 `sessions.json`과 SQLite v1·v2 가져오기는 지원하지 않는다.
 - `src/codex.mjs`는 계정마다 SDK client를 캐시하고 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`을 분리한다. 전역 환경을 전환하지 않는다.
-- Teams listener는 기본 계정과 기존 대화에 연결된 실행 가능한 계정의 `codex login status`와 sandbox를 시작 전에 확인한다.
+- Teams listener는 활성 프로젝트에 지정된 계정의 `codex login status`와 sandbox를 시작 전에 확인한다.
 - `codex-error-analyzer`의 `src/integrations/codex-accounts.mjs`는 계정별 홈 생성과 device login 흐름을 참고할 수 있다. 전역 활성 계정 방식은 대화별 고정에 맞지 않으므로 가져오지 않는다.
 - Teams 중복 event는 SQLite claim이 재시작 경계를 막는다. 메모리 dedupe는 hot cache다.
 - 관리자 웹은 SQLite 파일에 직접 연결하지 않고 Bot 백엔드를 사용한다.

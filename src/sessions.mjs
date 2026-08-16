@@ -69,13 +69,23 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
             || existing.provider_conversation_id !== turn.conversationId) {
             throw new TypeError("invalid conversation identity");
           }
+          if (turn.accountId && existing.account_id !== turn.accountId) {
+            throw new TypeError("conversation is assigned to a different Codex account");
+          }
           account = { id: existing.account_id, status: existing.account_status };
           db.prepare("UPDATE conversations SET updated_at = ? WHERE session_key = ?")
             .run(turn.createdAt, key);
         } else {
-          const selected = db.prepare(`SELECT account_id, status FROM accounts
-            WHERE is_default = 1 AND status = 'ready'`).get();
-          if (!selected) throw new TypeError("no ready default account");
+          const selected = turn.accountId
+            ? db.prepare(`SELECT account_id, status FROM accounts
+              WHERE account_id = ? AND status = 'ready'`).get(turn.accountId)
+            : db.prepare(`SELECT account_id, status FROM accounts
+              WHERE is_default = 1 AND status = 'ready'`).get();
+          if (!selected) {
+            throw new TypeError(turn.accountId
+              ? "requested Codex account is not ready"
+              : "no ready default account");
+          }
           account = { id: selected.account_id, status: selected.status };
           db.prepare(`INSERT INTO conversations (
               session_key, service, environment, provider_conversation_id,
@@ -665,6 +675,7 @@ function normalizeNewTurn(value) {
     createdAt: normalizeTimestamp(value.createdAt),
     eventKey,
     previousEventKey,
+    accountId: value.accountId == null ? null : normalizeCodexAccountId(value.accountId),
   };
 }
 

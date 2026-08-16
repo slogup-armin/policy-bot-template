@@ -14,7 +14,8 @@
     "login-dialog", "login-form", "login-panel", "logout-button", "more-turns", "network-form",
     "new-project-button", "next-page", "ngrok-authtoken", "ngrok-domain", "ngrok-token-state",
     "notice", "page-state", "previous-page", "project-dialog", "project-dialog-title",
-    "project-enabled", "project-endpoint-preview", "project-form", "project-name", "project-status", "projects",
+    "project-account-connect", "project-account-id", "project-codex-account", "project-enabled",
+    "project-endpoint-preview", "project-form", "project-name", "project-status", "projects",
     "reading-instructions", "refresh-button", "source-names", "source-path-filter", "source-paths",
     "source-picker-dialog", "source-picker-meta", "source-picker-title", "source-rows", "teams-app-id",
     "teams-password", "teams-password-state", "teams-tenant-id", "turns",
@@ -30,9 +31,11 @@
   let editingProjectId = null;
   let editingProjectPasswordConfigured = false;
   let loginAccountId = null;
+  let projectLoginAccountId = null;
   let loginTimer = null;
   let sourcePicker = null;
   let settings = { network: {}, projects: [] };
+  let accounts = [];
 
   elements["login-form"].addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -72,6 +75,7 @@
   elements["add-source"].addEventListener("click", () => appendSourceRow());
   elements["add-guide-entry"].addEventListener("click", () => appendGuideRow());
   elements["project-enabled"].addEventListener("change", syncProjectRequirements);
+  elements["project-account-connect"].addEventListener("click", startProjectLogin);
   elements["project-name"].addEventListener("input", updateProjectEndpointPreview);
   elements["close-source-picker"].addEventListener("click", closeSourcePicker);
   elements["source-picker-dialog"].addEventListener("cancel", (event) => {
@@ -112,6 +116,7 @@
     clearTimeout(loginTimer);
     loginTimer = null;
     loginAccountId = null;
+    projectLoginAccountId = null;
     sourcePicker = null;
     if (elements["source-picker-dialog"].open) elements["source-picker-dialog"].close();
     elements["admin-token"].value = "";
@@ -130,6 +135,7 @@
     elements["conversation-meta"].replaceChildren();
     elements.turns.replaceChildren();
     settings = { network: {}, projects: [] };
+    accounts = [];
     editingProjectId = null;
     editingProjectPasswordConfigured = false;
     elements.projects.replaceChildren();
@@ -203,7 +209,7 @@
     card.append(header);
 
     const credentials = document.createElement("p");
-    credentials.textContent = `Teams ${project.teams.appId} · secret ${project.teams.passwordConfigured ? "저장됨" : "미설정"}`;
+    credentials.textContent = `Codex ${project.codexAccountId || "미지정"} · Teams ${project.teams.appId} · secret ${project.teams.passwordConfigured ? "저장됨" : "미설정"}`;
     card.append(credentials);
     if (project.messagingEndpoint) {
       const endpoint = document.createElement("p");
@@ -253,6 +259,7 @@
     elements["project-name"].value = project?.id || "";
     elements["project-name"].disabled = Boolean(project);
     elements["project-enabled"].checked = project?.enabled ?? true;
+    syncProjectAccountOptions(project?.codexAccountId || "");
     elements["teams-app-id"].value = project?.teams.appId || "";
     elements["teams-tenant-id"].value = project?.teams.tenantId || "";
     elements["teams-password"].value = "";
@@ -282,6 +289,7 @@
 
   function syncProjectRequirements() {
     const required = elements["project-enabled"].checked;
+    elements["project-codex-account"].required = required;
     elements["teams-app-id"].required = required;
     elements["teams-tenant-id"].required = required;
     elements["teams-password"].required = required && !editingProjectPasswordConfigured;
@@ -485,6 +493,7 @@
       id: projectName,
       name: projectName,
       enabled: elements["project-enabled"].checked,
+      codexAccountId: elements["project-codex-account"].value,
       teams: {
         appId: elements["teams-app-id"].value.trim(),
         password: elements["teams-password"].value.trim(),
@@ -541,7 +550,32 @@
 
   async function loadAccounts() {
     const { data } = await api("/api/admin/accounts");
-    renderAccounts(data);
+    accounts = data;
+    renderAccounts(accounts);
+    syncProjectAccountOptions(elements["project-codex-account"].value);
+  }
+
+  function syncProjectAccountOptions(selected = "") {
+    const select = elements["project-codex-account"];
+    const value = selected || select.value;
+    const options = accounts.map((account) => {
+      const option = document.createElement("option");
+      option.value = account.id;
+      option.textContent = `${account.id} · ${account.status}`;
+      option.disabled = account.status !== "ready" && account.id !== value;
+      return option;
+    });
+    if (!options.some((option) => option.value === value) && value) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = `${value} · 사용 불가`;
+      option.disabled = true;
+      options.unshift(option);
+    }
+    select.replaceChildren(...options);
+    const fallback = accounts.find(({ isDefault, status }) => isDefault && status === "ready")
+      || accounts.find(({ status }) => status === "ready");
+    select.value = value || fallback?.id || "";
   }
 
   function renderAccounts(accounts) {
@@ -577,8 +611,17 @@
     event.preventDefault();
     const accountId = elements["account-id"].value.trim();
     if (!accountId) return;
+    projectLoginAccountId = null;
     await startLogin(accountId);
     elements["account-id"].value = "";
+  }
+
+  async function startProjectLogin() {
+    const accountId = elements["project-account-id"].value.trim();
+    if (!accountId || !elements["project-account-id"].reportValidity()) return;
+    projectLoginAccountId = accountId;
+    await startLogin(accountId);
+    elements["project-account-id"].value = "";
   }
 
   async function startLogin(accountId) {
@@ -620,6 +663,9 @@
           pollLogin(data.pollAfterMs);
         } else {
           await loadAccounts();
+          if (data.status === "completed" && projectLoginAccountId === accountId) {
+            syncProjectAccountOptions(accountId);
+          }
         }
       } catch (error) {
         elements["device-status"].textContent = error.message;

@@ -45,12 +45,22 @@ function createCodexQa({
 
   const queues = new Map();
 
-  function ask({ service, env, conversationId, message, signal, eventKey, previousEventKey }) {
+  function ask({
+    service,
+    env,
+    conversationId,
+    message,
+    signal,
+    eventKey,
+    previousEventKey,
+    accountId,
+  }) {
     const scope = {
       service: requiredKeyPart(service, "service"),
       env: requiredKeyPart(env, "env"),
     };
     const normalizedConversationId = requiredKeyPart(conversationId, "conversationId");
+    const requestedAccountId = accountId == null ? null : normalizeCodexAccountId(accountId);
     const key = sessionKey({ ...scope, conversationId: normalizedConversationId });
     const queueKey = scopeKey(scope);
     const previous = queues.get(queueKey) || Promise.resolve();
@@ -63,6 +73,7 @@ function createCodexQa({
         createdAt: now().toISOString(),
         eventKey,
         previousEventKey,
+        accountId: requestedAccountId,
       });
       if (started.duplicate) return started;
       const { turnId, accountId, accountStatus } = started;

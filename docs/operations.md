@@ -1,6 +1,6 @@
 # Policy Bot 운영 기준
 
-갱신일: 2026-08-12
+갱신일: 2026-08-16
 관련 문서: [아키텍처](architecture.md), [프로젝트별 관리자 설정](project-settings.md), [구현 계획](implementation-plan.md), [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)
 
 ## 설정 계약
@@ -40,7 +40,7 @@ env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" 
 env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" codex --config 'cli_auth_credentials_store="file"' login status
 ```
 
-`POLICY_BOT_CODEX_ACCOUNT_ID`는 `sessions.sqlite` 생성 시에만 사용한다. 이후 기본 계정은 관리자 웹에서 바꾸며 재시작 후에도 SQLite 값이 유지된다. 기존 대화는 원래 계정을 유지한다.
+`POLICY_BOT_CODEX_ACCOUNT_ID`는 `sessions.sqlite` 생성과 기존 설정 이전에 사용한다. 이후 기본 계정은 localhost REST용으로 유지한다. Teams 봇은 프로젝트에 선택한 계정만 사용하며 기존 대화는 처음 고정된 계정을 유지한다.
 
 최초 기본 계정 bootstrap은 아직 수동이다. 추가 계정은 관리자 웹의 device login을 사용한다. 기존 ID 재로그인은 다른 ChatGPT 계정으로 교체될 위험이 있어 막으며 새 ID를 사용한다.
 
@@ -60,6 +60,7 @@ openssl rand -hex 32
 - 프로젝트·Teams·Git source·읽기 가이드·네트워크 설정
 - Git 연결 확인과 tracked 파일·폴더 선택
 - 추가 계정 device login
+- 프로젝트별 Codex 계정 선택
 - `ready/draining`과 기본 계정 변경
 - Teams conversation ID, 질문·답변 원문 조회
 
@@ -71,7 +72,7 @@ openssl rand -hex 32
 2. URL-safe 프로젝트명·Teams app ID·endpoint·활성 scope 중복과 필수 Teams·Git·allowlist 값을 검증한다.
 3. 데이터 디렉터리와 세션 파일을 열어 기본 계정과 기존 계정 고정을 읽는다.
 4. 관리자 listener를 항상 시작한다.
-5. 활성 프로젝트가 있으면 저장된 기본 계정과 기존 대화에 연결된 실행 가능한 계정의 로그인·sandbox를 검증한다.
+5. 활성 프로젝트가 있으면 각 프로젝트에 지정된 Codex 계정의 로그인·sandbox를 검증한다.
 6. 검증에 성공하면 프로젝트별 Teams App route를 등록하고 공유 HTTP listener를 한 번 시작한다. 실패하면 관리자 repair mode와 health 503을 유지한다.
 
 프로젝트가 없으면 setup mode와 health 200으로 관리자 입력을 기다린다. 초기 운영 clone은 첫 질문에서 수행된다. 관리자 `Git 확인`은 그 전에 별도 임시 shallow clone으로 연결과 tracked tree를 검사한다. private Git credential과 전용 Codex 로그인 자동 bootstrap은 아직 없으며 실제 private 저장소 E2E도 실행하지 않았다.

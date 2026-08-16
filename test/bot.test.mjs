@@ -19,7 +19,12 @@ import {
   verifyCodexLogin,
   verifyCodexSandbox,
 } from "../src/codex.mjs";
-import { createPolicyBotQa, createPolicyBotRequestHandler, listen } from "../src/server.mjs";
+import {
+  createPolicyBotQa,
+  createPolicyBotRequestHandler,
+  createPolicyBotRuntime,
+  listen,
+} from "../src/server.mjs";
 import { SessionStoreError, createSessionStore } from "../src/sessions.mjs";
 
 const temporaryDirectories = [];
@@ -383,6 +388,43 @@ test("기본 계정을 바꿔도 기존 대화는 원래 Codex 계정을 재개�
     .map(({ question }) => question), ["후속 질문", "첫 질문"]);
   assert.equal(Object.hasOwn(detail.turns.items[0], "threadId"), false);
   assert.equal(Object.hasOwn(detail.turns.items[0], "basis"), false);
+});
+
+test("요청한 프로젝트 계정만 새 대화에 배정한다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const sessions = createSessionStore({ filePath, defaultAccountId: "account-a" });
+  await sessions.initialize();
+  await sessions.registerAccount("account-b");
+  await sessions.setAccountStatus("account-b", "ready");
+  const codexByAccount = { "account-a": fakeCodex(), "account-b": fakeCodex() };
+  const qa = createCodexQa({
+    codexForAccount: (accountId) => codexByAccount[accountId],
+    repositories: fakeRepositories(root),
+    sessions,
+  });
+
+  await qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "project-chat",
+    message: "질문",
+    accountId: "account-b",
+  });
+
+  assert.deepEqual(codexByAccount["account-a"].calls, []);
+  assert.deepEqual(codexByAccount["account-b"].calls.map(({ type }) => type), ["start", "run"]);
+  await assert.rejects(qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "project-chat",
+    message: "다른 계정 질문",
+    accountId: "account-a",
+  }), SessionStoreError);
+  assert.deepEqual(codexByAccount["account-a"].calls, []);
+  assert.deepEqual(readConversationAccounts(filePath), [
+    { conversationId: "project-chat", accountId: "account-b" },
+  ]);
 });
 
 test("계정 상태와 기본 계정 불변식을 transaction으로 지킨다", async () => {
@@ -844,6 +886,24 @@ test("저장된 기본 계정 preflight 실패 시 env 값으로 덮어쓰지 �
     [{ account_id: "account-a", is_default: 1 }],
   );
   database.close();
+});
+
+test("프로젝트가 지정한 Codex 계정만 preflight한다", async () => {
+  const root = await temporaryDirectory();
+  const calls = [];
+  const runtime = await createPolicyBotRuntime({
+    codexEnv: { CODEX_HOME: join(root, "codex") },
+    dataDirectory: join(root, "data"),
+    projects: [],
+    loginPreflight: async ({ codexEnv }) => calls.push(codexEnv.CODEX_HOME.split("/").at(-1)),
+    sandboxPreflight: async () => {},
+  });
+  await runtime.sessions.registerAccount("project-account");
+  await runtime.sessions.setAccountStatus("project-account", "ready");
+
+  await runtime.preflight(["project-account"]);
+  assert.deepEqual(calls, ["project-account"]);
+  await assert.rejects(runtime.preflight(["missing-account"]), /unavailable/);
 });
 
 test("Codex sandbox preflight가 작업공간과 외부 canary를 분리한다", async () => {

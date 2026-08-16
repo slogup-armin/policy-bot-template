@@ -72,6 +72,10 @@ test("활성 프로젝트의 Teams·allowlist·정책 및 코드 source를 검�
     project({ name: "기존 표시 이름" }),
   ])).projects[0].name, "orders-dev");
   assert.throws(
+    () => normalizeSettings(settings([project({ codexAccountId: "" })])),
+    /Codex account/,
+  );
+  assert.throws(
     () => normalizeSettings(settings([project({ id: "주문" })])),
     /project name must use lowercase/,
   );
@@ -132,6 +136,7 @@ test("활성 설정을 기존 repository runtime 형식으로 변환한다", () 
     }),
   ]));
   assert.deepEqual(projects, [{
+    codexAccountId: "default",
     service: "orders-dev",
     env: "default",
     policy: { url: "https://git.example/policy.git", branch: "main" },
@@ -170,11 +175,13 @@ test("기존 정적 프로젝트와 Teams 환경을 첫 설정 파일로 가져�
     TEAMS_SERVICE: "orders",
     TEAMS_ENV: "dev",
     TEAMS_ALLOWED_USERS: "user-1,user-2",
+    POLICY_BOT_CODEX_ACCOUNT_ID: "legacy-account",
     NGROK_DOMAIN: "legacy.ngrok.app",
     NGROK_AUTHTOKEN: "legacy-ngrok-secret",
   });
   assert.equal(migrated.projects[0].id, "orders-dev");
   assert.equal(migrated.projects[0].enabled, true);
+  assert.equal(migrated.projects[0].codexAccountId, "legacy-account");
   assert.equal(migrated.projects[0].messagingPath, "/api/messages");
   assert.deepEqual(migrated.projects[0].scope, { service: "orders", env: "dev" });
   assert.deepEqual(migrated.projects[0].sources.map(({ name, role }) => ({ name, role })), [

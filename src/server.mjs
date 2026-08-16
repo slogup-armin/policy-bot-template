@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { configuredCodexAccountId } from "./accounts.mjs";
+import { configuredCodexAccountId, normalizeCodexAccountId } from "./accounts.mjs";
 import { startAdminServer } from "./admin.mjs";
 import {
   CodexTimeoutError,
@@ -183,9 +183,19 @@ async function createPolicyBotRuntime({
     defaultAccountId,
   });
   await sessions.initialize();
-  const preflight = async () => {
-    await Promise.all((await sessions.listAccounts())
-      .filter(({ isBound, isDefault, status }) => (isDefault || isBound)
+  const preflight = async (requiredAccountIds = []) => {
+    const accounts = await sessions.listAccounts();
+    const required = new Set(requiredAccountIds.map(normalizeCodexAccountId));
+    for (const accountId of required) {
+      const account = accounts.find(({ id }) => id === accountId);
+      if (!account || !["ready", "draining"].includes(account.status)) {
+        throw new Error(`Codex account ${accountId} is unavailable`);
+      }
+    }
+    await Promise.all(accounts
+      .filter(({ id, isBound, isDefault, status }) => (required.size
+        ? required.has(id)
+        : isDefault || isBound)
         && (status === "ready" || status === "draining"))
       .map(({ id }) => preflightAccount(id)));
   };

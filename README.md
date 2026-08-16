@@ -1,6 +1,6 @@
 # Policy Bot
 
-갱신일: 2026-08-12
+갱신일: 2026-08-16
 상태: 프로젝트별 Teams 봇·관리자 설정 구현 완료, 운영 검증 전이라 배포 금지
 
 ## 목적
@@ -75,10 +75,11 @@ npm run start:teams
 설정이 없으면 Teams listener는 setup mode로 시작하고 `/health`가 `{ "ok": true, "configured": false }`를 반환한다. `http://127.0.0.1:5051/admin`에서 다음 순서로 설정한다.
 
 1. 회사 공통 ngrok domain과 authtoken을 저장한다.
-2. URL-safe 프로젝트명, Teams Application(client) ID·client secret 값·Tenant ID, 사용자·Team allowlist를 입력한다.
-3. 정책·backend·frontend Git source를 필요한 개수만큼 추가한다.
-4. 각 source의 `Git 확인`을 눌러 tracked 파일·폴더를 다중 선택하고 읽는 조건·메모를 적는다.
-5. 프로젝트를 저장하고 프로세스를 재시작한 뒤 표시된 endpoint를 해당 Teams 앱에 등록한다.
+2. Codex 계정에서 새 ID로 device login을 완료한다.
+3. URL-safe 프로젝트명과 이 봇 전용 Codex 계정을 선택하고 Teams Application(client) ID·client secret 값·Tenant ID, 사용자·Team allowlist를 입력한다.
+4. 정책·backend·frontend Git source를 필요한 개수만큼 추가한다.
+5. 각 source의 `Git 확인`을 눌러 tracked 파일·폴더를 다중 선택하고 읽는 조건·메모를 적는다.
+6. 프로젝트를 저장하고 프로세스를 재시작한 뒤 표시된 endpoint를 해당 Teams 앱에 등록한다.
 
 프로젝트명은 소문자 영문·숫자·하이픈만 허용하며 그대로 `/api/messages/<프로젝트명>`에 연결된다. 생성 후에는 바꿀 수 없다. 활성 프로젝트는 Teams 자격 증명 세 값, allowlist 하나 이상, 이름이 `policy`이고 역할이 `policy`인 source, 코드 source 하나 이상이 필요하다. 프로젝트명, Teams app ID, endpoint와 활성 `service/env` scope는 중복될 수 없다. 변경값은 재시작 후 적용된다.
 
@@ -103,7 +104,7 @@ env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" 
 env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" codex --config 'cli_auth_credentials_store="file"' login status
 ```
 
-`POLICY_BOT_CODEX_ACCOUNT_ID`는 새 SQLite의 최초 기본 계정만 정한다. 추가 계정은 관리자 웹의 device login으로 연결한다. 기본 계정 변경은 신규 대화에만 적용되며 기존 대화는 원래 계정과 thread를 유지한다.
+`POLICY_BOT_CODEX_ACCOUNT_ID`는 새 SQLite의 최초 기본 계정만 정하며 localhost REST와 기존 설정 이전에 사용한다. Teams 봇은 관리자 화면에서 프로젝트에 선택한 계정만 사용하고 다른 계정으로 자동 전환하지 않는다. 프로젝트 계정 변경 후 기존 Teams 대화는 계정 불일치로 실패하므로 새 대화를 시작한다.
 
 첫 질문에서 `data/scopes/<scope-hash>` 아래 source를 clone한다. 이후 질문은 모든 `fetch`와 `pull --ff-only`가 성공한 commit basis로만 답한다. 선택 경로는 Codex 탐색 우선순위이지 접근 제한은 아니다. Codex는 해당 프로젝트의 clone 전체를 읽을 수 있다. 선택 경로 또는 지침이 바뀌면 context hash가 바뀌어 새 thread를 시작한다.
 
@@ -144,7 +145,7 @@ docker compose config
 npm test
 ```
 
-2026-08-12 기준 65개 테스트가 통과한다.
+2026-08-16 기준 67개 테스트가 통과한다.
 
 ## 문서
 

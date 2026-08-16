@@ -23,6 +23,7 @@ function createTeamsMessageHandler({
   tenantId,
   service,
   env,
+  accountId = null,
   botId = "",
   proactiveSend,
   allowedUserIds = [],
@@ -101,6 +102,7 @@ function createTeamsMessageHandler({
       previousEventKey,
       service,
       env,
+      accountId,
       message,
       target,
       proactiveSend,
@@ -134,6 +136,7 @@ async function answerInBackground({
   previousEventKey,
   service,
   env,
+  accountId,
   message,
   target,
   proactiveSend,
@@ -150,6 +153,7 @@ async function answerInBackground({
       message,
       signal,
       eventKey,
+      ...(accountId ? { accountId } : {}),
       ...(previousEventKey ? { previousEventKey } : {}),
     });
     if (result?.duplicate || signal.aborted) return;
@@ -269,7 +273,7 @@ async function main() {
     let codexReady = configured;
     if (configured) {
       try {
-        await runtime.preflight();
+        await runtime.preflight(projects.map(({ codexAccountId }) => codexAccountId));
       } catch {
         codexReady = false;
         console.error("Policy Bot Codex preflight failed; admin repair mode");
@@ -357,6 +361,7 @@ function createProjectBots({
       tenantId: project.teams.tenantId,
       service: project.scope.service,
       env: project.scope.env,
+      accountId: project.codexAccountId,
       allowedUserIds: project.teams.allowedUserIds,
       allowedTeamIds: project.teams.allowedTeamIds,
       proactiveSend: ({ conversationId, conversationType, rootMessageId, text }) => (

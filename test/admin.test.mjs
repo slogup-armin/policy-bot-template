@@ -258,6 +258,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.match(page.body, /프로젝트 추가/);
   assert.match(page.body, /Client secret 값/);
   assert.match(page.body, /프로젝트명 · URL path/);
+  assert.match(page.body, /이 봇이 사용할 계정/);
   assert.match(page.body, /project-endpoint-preview/);
   assert.doesNotMatch(page.body, /id="project-id"/);
   assert.match(page.body, /모든 프로젝트가 이 ngrok 하나를 공유/);
@@ -295,6 +296,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.equal(project.body.includes("teams-secret-value"), false);
   assert.equal(JSON.parse(project.body).data.messagingEndpoint,
     "https://company.ngrok.app/api/messages/orders-dev");
+  assert.equal(JSON.parse(project.body).data.codexAccountId, "account-b");
   const configured = await adminRequest(handler, { url: "/api/admin/settings", token });
   assert.equal(configured.status, 200);
   assert.equal(JSON.parse(configured.body).data.projects.length, 1);
@@ -446,6 +448,7 @@ function adminProject() {
     id: "orders-dev",
     name: "orders-dev",
     enabled: true,
+    codexAccountId: "account-b",
     teams: {
       appId: "11111111-1111-4111-8111-111111111111",
       password: "teams-secret-value",
