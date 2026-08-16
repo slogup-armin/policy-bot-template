@@ -11,7 +11,7 @@
 
 ## 결정
 
-- 포크의 `main`은 Claude 템플릿, `codex/codex-sdk`는 이 구현의 독립 이력을 유지한다. 공통 수정은 검토 후 필요한 커밋만 수동 반영한다.
+- 포크의 `main`은 Claude 템플릿, `codex/codex-sdk`는 `main`에서 분기한 Codex 구현이다. 기존 Codex 세부 이력은 `archive/codex-history`에 보존하며 공통 수정은 검토 후 필요한 커밋만 수동 반영한다.
 - 정책·backend·frontend 원격 Git을 앱 전용 clone으로 관리한다. 다른 서비스의 working tree나 데이터 디렉터리를 공유하지 않는다.
 - Codex SDK thread ID를 대화별로 저장하고 다음 질문에서 재개한다. 프로세스가 계속 살아 있어야 하는 구조로 만들지 않는다.
 - Codex는 clone을 읽기만 한다. 정책 변경, commit, push, 코드 수정은 지원하지 않는다.
