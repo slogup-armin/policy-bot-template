@@ -1,5 +1,7 @@
 # Policy Bot
 
+> 이 브랜치는 Codex SDK 구현인 `codex/codex-sdk`다. Claude 구현은 `main`에 있으며 두 장기 브랜치는 서로 merge하지 않는다.
+
 갱신일: 2026-08-16
 상태: 프로젝트별 Teams 봇·관리자 설정 구현 완료, 운영 검증 전이라 배포 금지
 
@@ -9,7 +11,7 @@
 
 ## 결정
 
-- `policy-bot-template`을 포크하지 않고 새 서비스로 구현한다. 템플릿에는 라이선스가 없으므로 코드는 복사하지 않고 Teams 연동 흐름만 참고한다.
+- 포크의 `main`은 Claude 템플릿, `codex/codex-sdk`는 이 구현의 독립 이력을 유지한다. 공통 수정은 검토 후 필요한 커밋만 수동 반영한다.
 - 정책·backend·frontend 원격 Git을 앱 전용 clone으로 관리한다. 다른 서비스의 working tree나 데이터 디렉터리를 공유하지 않는다.
 - Codex SDK thread ID를 대화별로 저장하고 다음 질문에서 재개한다. 프로세스가 계속 살아 있어야 하는 구조로 만들지 않는다.
 - Codex는 clone을 읽기만 한다. 정책 변경, commit, push, 코드 수정은 지원하지 않는다.
