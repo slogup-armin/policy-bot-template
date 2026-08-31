@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { after, test } from "node:test";
 import { codexAccountEnvironment } from "../src/accounts.mjs";
-import { adminConfiguration, createAdminRequestHandler } from "../src/admin.mjs";
+import {
+  adminConfiguration,
+  createAdminRequestHandler,
+  operationalReadiness,
+} from "../src/admin.mjs";
 import { createDeviceLoginManager } from "../src/device-login.mjs";
 import { RepositorySyncError } from "../src/repositories.mjs";
 import { createSessionStore } from "../src/sessions.mjs";
@@ -189,6 +193,30 @@ test("device login 종료가 응답 없는 child를 강제 종료할 때까지 �
   assert.deepEqual(children[0].killSignals, ["SIGTERM", "SIGKILL"]);
 });
 
+test("운영 준비 상태는 Bot·Codex·Git·ngrok을 안전하게 요약한다", () => {
+  const project = adminProject();
+  project.teams = { ...project.teams, passwordConfigured: true };
+  const readiness = operationalReadiness({
+    settings: {
+      restartRequired: false,
+      network: { ngrokDomain: "company.ngrok.app", ngrokAuthtokenConfigured: true },
+      projects: [project],
+    },
+    accounts: [{ id: "account-b", status: "ready" }],
+    runtime: { mode: "teams", configured: true, ready: true, listening: true, draining: false },
+  });
+
+  assert.equal(readiness.overall, "ready");
+  assert.deepEqual(readiness.checks.map(({ id, status }) => ({ id, status })), [
+    { id: "bot", status: "ready" },
+    { id: "codex", status: "ready" },
+    { id: "git", status: "ready" },
+    { id: "ngrok", status: "ready" },
+  ]);
+  assert.deepEqual(readiness.blockers, []);
+  assert.equal(JSON.stringify(readiness).includes("teams-secret-value"), false);
+});
+
 test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 무인증을 지원한다", async () => {
   const root = await temporaryDirectory();
   const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
@@ -219,6 +247,9 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   const handler = createAdminRequestHandler({
     sessions,
     settings,
+    runtimeStatus: () => ({
+      mode: "teams", configured: true, ready: true, listening: true, draining: false,
+    }),
     inspectSource: async (source) => {
       inspectionCalls.push(source);
       if (source.url.includes("unreachable")) {
@@ -256,6 +287,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.equal(page.status, 200);
   assert.match(page.body, /Policy Bot 운영실/);
   assert.match(page.body, /프로젝트 추가/);
+  assert.match(page.body, /운영 준비 상태/);
   assert.match(page.body, /Client secret 값/);
   assert.match(page.body, /프로젝트명 · URL path/);
   assert.match(page.body, /이 봇이 사용할 계정/);
@@ -268,6 +300,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   const adminScript = await adminRequest(handler, { url: "/admin/admin.js" });
   assert.equal(adminScript.status, 200);
   assert.match(adminScript.body, /\/api\/admin\/sources\/inspect/);
+  assert.match(adminScript.body, /\/api\/admin\/readiness/);
   assert.match(adminScript.body, /Git 확인/);
 
   const accounts = await adminRequest(handler, { url: "/api/admin/accounts", token });
@@ -297,6 +330,11 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.equal(JSON.parse(project.body).data.messagingEndpoint,
     "https://company.ngrok.app/api/messages/orders-dev");
   assert.equal(JSON.parse(project.body).data.codexAccountId, "account-b");
+  const readiness = await adminRequest(handler, { url: "/api/admin/readiness", token });
+  assert.equal(readiness.status, 200);
+  assert.equal(JSON.parse(readiness.body).data.overall, "attention");
+  assert.equal(JSON.parse(readiness.body).data.checks[0].status, "warning");
+  assert.equal(readiness.body.includes("secret-value"), false);
   const configured = await adminRequest(handler, { url: "/api/admin/settings", token });
   assert.equal(configured.status, 200);
   assert.equal(JSON.parse(configured.body).data.projects.length, 1);

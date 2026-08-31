@@ -26,6 +26,7 @@ test("설정을 원자 파일에 저장하고 secret은 공개 결과에서 제�
     version: 1,
     network: { ngrokDomain: "", ngrokAuthtokenConfigured: false },
     projects: [],
+    restartRequired: false,
   });
   assert.equal((await stat(filePath)).mode & 0o777, 0o600);
 
@@ -41,10 +42,28 @@ test("설정을 원자 파일에 저장하고 secret은 공개 결과에서 제�
 
   const publicValue = await store.get();
   assert.equal(publicValue.network.ngrokAuthtokenConfigured, true);
+  assert.equal(publicValue.restartRequired, true);
   assert.equal(JSON.stringify(publicValue).includes("private"), false);
   const stored = JSON.parse(await readFile(filePath, "utf8"));
   assert.equal(stored.network.ngrokAuthtoken, "ngrok-private-token");
   assert.equal(stored.projects[0].teams.password, "teams-private-secret");
+});
+
+test("재시작 뒤 설정 변경이 있을 때만 재시작 필요로 표시한다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "settings.json");
+  const store = createSettingsStore({ filePath });
+  await store.initialize(() => settings([project()]));
+  assert.equal((await store.get()).restartRequired, false);
+  assert.equal((await store.get()).projects[0].restartRequired, false);
+
+  await store.updateProject("orders-dev", { readingGuide: { instructions: "변경", entries: [] } });
+  assert.equal((await store.get()).restartRequired, true);
+  assert.equal((await store.get()).projects[0].restartRequired, true);
+
+  const restarted = createSettingsStore({ filePath });
+  await restarted.initialize();
+  assert.equal((await restarted.get()).restartRequired, false);
 });
 
 test("빈 secret 수정은 보존하고 null은 비활성 프로젝트에서 삭제한다", async () => {

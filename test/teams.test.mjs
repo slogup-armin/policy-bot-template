@@ -75,6 +75,23 @@ test("채널은 bot mention만 처리하고 해당 mention만 질문에서 제�
   assert.equal(harness.proactive[0].conversationType, "channel");
 });
 
+test("채널 링크의 groupId로 해당 Team을 허용한다", async () => {
+  const harness = createHarness({ allowedUserIds: [], allowedTeamIds: ["group-1"] });
+  const incoming = activity({
+    conversationType: "channel",
+    aadObjectId: "other-user",
+    teamId: "internal-team-1",
+    teamAadGroupId: "group-1",
+    text: "<at>Policy Bot</at> 테스트",
+    entities: [{ type: "mention", mentioned: { id: "bot-1" }, text: "<at>Policy Bot</at>" }],
+  });
+
+  await harness.handler.handle(harness.context(incoming));
+  await harness.handler.waitForIdle();
+
+  assert.equal(harness.calls.length, 1);
+});
+
 test("다른 tenant, 빈 질문, 과대 질문을 Codex에 보내지 않는다", async () => {
   const harness = createHarness();
   await harness.handler.handle(harness.context(activity({ tenantId: "other" })));
@@ -224,6 +241,11 @@ test("Codex 환경과 thread root를 검증한다", () => {
     HOME: "/home/me",
     POLICY_BOT_CODEX_HOME: "/home/me/.codex",
   }), /must not use the personal Codex home/);
+  assert.equal(botCodexEnvironment({
+    HOME: "/home/me",
+    POLICY_BOT_CODEX_HOME: "/home/me/.codex",
+    POLICY_BOT_ALLOW_PERSONAL_CODEX_HOME_FOR_LOCAL_TEST: "true",
+  }).CODEX_HOME, "/home/me/.codex");
   const isolated = botCodexEnvironment({
     HOME: "/home/me",
     POLICY_BOT_CODEX_HOME: "/srv/policy-bot/codex",
@@ -449,6 +471,7 @@ function activity({
   replyToId,
   aadObjectId = "user-aad-1",
   teamId,
+  teamAadGroupId,
 } = {}) {
   const value = {
     type: "message",
@@ -458,7 +481,10 @@ function activity({
     from: { aadObjectId },
     recipient: { id: "bot-1" },
     conversation: { id: conversationId, conversationType },
-    channelData: { tenant: { id: tenantId }, team: teamId ? { id: teamId } : undefined },
+    channelData: {
+      tenant: { id: tenantId },
+      team: teamId ? { id: teamId, aadGroupId: teamAadGroupId } : undefined,
+    },
     entities,
   };
   value.isRecipientMentioned = () => value.entities.some(

@@ -16,6 +16,7 @@
     "network-details", "network-summary", "notice", "page-state", "previous-page", "project-count", "project-dialog", "project-dialog-title",
     "project-account-connect", "project-account-id", "project-codex-account", "project-enabled",
     "project-endpoint-preview", "project-form", "project-name", "project-status", "projects",
+    "readiness-blockers", "readiness-checks", "readiness-overall",
     "reading-instructions", "refresh-button", "source-names", "source-path-filter", "source-paths",
     "source-picker-dialog", "source-picker-meta", "source-picker-title", "source-rows", "teams-app-id",
     "teams-password", "teams-password-state", "teams-tenant-id", "turns",
@@ -140,6 +141,11 @@
     settings = { network: {}, projects: [] };
     accounts = [];
     elements["project-count"].textContent = "0";
+    elements["readiness-overall"].textContent = "확인 중";
+    elements["readiness-overall"].className = "badge setup";
+    elements["readiness-checks"].replaceChildren();
+    elements["readiness-blockers"].replaceChildren();
+    elements["readiness-blockers"].hidden = true;
     editingProjectId = null;
     editingProjectPasswordConfigured = false;
     elements.projects.replaceChildren();
@@ -170,7 +176,35 @@
   }
 
   async function refresh() {
-    await Promise.all([loadSettings(), loadAccounts(), loadConversations()]);
+    await Promise.all([loadSettings(), loadAccounts(), loadConversations(), loadReadiness()]);
+  }
+
+  async function loadReadiness() {
+    const { data } = await api("/api/admin/readiness");
+    renderReadiness(data);
+  }
+
+  function renderReadiness(readiness) {
+    const overallLabels = { ready: "준비 완료", attention: "확인 필요", setup: "설정 필요" };
+    elements["readiness-overall"].textContent = overallLabels[readiness.overall] || readiness.overall;
+    elements["readiness-overall"].className = `badge ${readiness.overall}`;
+    elements["readiness-checks"].replaceChildren(...readiness.checks.map((check) => {
+      const card = element("article", "readiness-card");
+      const header = document.createElement("header");
+      const title = document.createElement("h3");
+      title.textContent = check.label;
+      header.append(title, statusBadge(check.status));
+      const summary = document.createElement("p");
+      summary.textContent = check.summary;
+      card.append(header, summary);
+      return card;
+    }));
+    elements["readiness-blockers"].replaceChildren(...readiness.blockers.map((message) => {
+      const item = document.createElement("li");
+      item.textContent = message;
+      return item;
+    }));
+    elements["readiness-blockers"].hidden = readiness.blockers.length === 0;
   }
 
   async function loadSettings() {
@@ -251,7 +285,7 @@
           ngrokAuthtoken: elements["ngrok-authtoken"].value.trim(),
         }),
       });
-      await loadSettings();
+      await Promise.all([loadSettings(), loadReadiness()]);
       setNotice("네트워크 설정을 저장했습니다.", "success");
     } catch (error) {
       setNotice(error.message, "error");
@@ -532,7 +566,7 @@
     try {
       await api(path, { method: isEditing ? "PATCH" : "POST", body: JSON.stringify(project) });
       closeProjectForm();
-      await loadSettings();
+      await Promise.all([loadSettings(), loadReadiness()]);
       setNotice(`프로젝트를 ${isEditing ? "수정" : "추가"}했습니다.`, "success");
     } catch (error) {
       elements["project-status"].textContent = error.message;
@@ -544,7 +578,7 @@
     if (!window.confirm(`'${project.name}' 프로젝트를 삭제할까요?`)) return;
     try {
       await api(`/api/admin/projects/${encodeURIComponent(project.id)}`, { method: "DELETE" });
-      await loadSettings();
+      await Promise.all([loadSettings(), loadReadiness()]);
       setNotice("프로젝트를 삭제했습니다.", "success");
     } catch (error) {
       setNotice(error.message, "error");
@@ -642,7 +676,7 @@
       });
       loginAccountId = accountId;
       showLogin(data);
-      await loadAccounts();
+      await Promise.all([loadAccounts(), loadReadiness()]);
       pollLogin(data.pollAfterMs);
     } catch (error) {
       setNotice(error.message, "error");
@@ -672,7 +706,7 @@
         if (["starting", "pending", "verifying"].includes(data.status)) {
           pollLogin(data.pollAfterMs);
         } else {
-          await loadAccounts();
+          await Promise.all([loadAccounts(), loadReadiness()]);
           if (data.status === "completed" && projectLoginAccountId === accountId) {
             syncProjectAccountOptions(accountId);
           }
@@ -692,7 +726,7 @@
       });
       if (loginAccountId !== accountId) return;
       showLogin(data);
-      await loadAccounts();
+      await Promise.all([loadAccounts(), loadReadiness()]);
     } catch (error) {
       elements["device-status"].textContent = error.message;
     }
@@ -734,7 +768,7 @@
   async function mutateAccount(path, options, message) {
     try {
       await api(path, options);
-      await loadAccounts();
+      await Promise.all([loadAccounts(), loadReadiness()]);
       setNotice(message, "success");
     } catch (error) {
       setNotice(error.message, "error");
@@ -911,6 +945,9 @@
   function statusBadge(status) {
     const labels = {
       ready: "사용 가능",
+      warning: "확인 필요",
+      blocked: "차단",
+      setup: "설정 필요",
       draining: "신규 배정 중지",
       reauth_required: "로그인 필요",
       disabled: "비활성",

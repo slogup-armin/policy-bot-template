@@ -141,6 +141,28 @@ label { display: block; margin-bottom: 0.45rem; font-size: 0.85rem; font-weight:
 .summary-card span { color: var(--muted); font-size: 0.82rem; }
 .summary-card strong { font-size: 1.35rem; font-variant-numeric: tabular-nums; }
 
+.readiness-panel {
+  padding: clamp(1rem, 2.5vw, 1.7rem);
+  border: 1px solid rgb(23 32 29 / 8%);
+  border-radius: 1.25rem;
+  background: rgb(255 255 255 / 94%);
+  box-shadow: var(--shadow);
+}
+.readiness-heading, .readiness-card header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.readiness-heading { margin-bottom: 1rem; }
+.readiness-heading h2, .readiness-card h3 { margin: 0; }
+.readiness-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.7rem; }
+.readiness-card { padding: 0.85rem; border: 1px solid var(--line); border-radius: 0.85rem; background: #fbfcfb; }
+.readiness-card h3 { font-size: 0.95rem; }
+.readiness-card p { margin: 0.65rem 0 0; color: var(--muted); font-size: 0.8rem; line-height: 1.45; }
+.readiness-blockers { margin: 0.9rem 0 0; padding: 0.8rem 1rem 0.8rem 2rem; border-radius: 0.8rem; color: var(--danger); background: var(--danger-soft); font-size: 0.85rem; }
+.readiness-blockers li + li { margin-top: 0.35rem; }
+
 .compact-panel { padding: 0; overflow: hidden; }
 .compact-details + .compact-details { border-top: 1px solid var(--line); }
 .compact-details > summary {
@@ -240,8 +262,8 @@ legend { padding: 0 0.35rem; font-weight: 800; }
 .badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 0.3rem 0.55rem; font-size: 0.72rem; font-weight: 800; }
 .badge-group { display: inline-flex; flex-wrap: wrap; gap: 0.3rem; }
 .badge.ready, .badge.succeeded, .badge.delivered { color: var(--accent); background: var(--accent-soft); }
-.badge.draining, .badge.pending { color: var(--warning); background: var(--warning-soft); }
-.badge.reauth_required, .badge.disabled, .badge.failed, .badge.delivery_failed { color: var(--danger); background: var(--danger-soft); }
+.badge.draining, .badge.pending, .badge.warning, .badge.attention, .badge.setup { color: var(--warning); background: var(--warning-soft); }
+.badge.reauth_required, .badge.disabled, .badge.failed, .badge.delivery_failed, .badge.blocked { color: var(--danger); background: var(--danger-soft); }
 .badge.default { margin-left: 0.35rem; color: #345676; background: #e5eff7; }
 
 .table-wrap { overflow-x: auto; }
@@ -297,6 +319,7 @@ dialog::backdrop { background: rgb(16 25 21 / 52%); backdrop-filter: blur(3px); 
   .login-panel { grid-template-columns: 1fr; margin-top: 5vh; }
   .hero, .panel-heading { align-items: stretch; flex-direction: column; }
   .summary-grid { grid-template-columns: 1fr; gap: 0.5rem; }
+  .readiness-grid { grid-template-columns: 1fr; }
   .account-form, .input-row { flex-direction: column; width: 100%; }
   .account-grid { grid-template-columns: 1fr; }
   .network-form, .form-grid { grid-template-columns: 1fr; }

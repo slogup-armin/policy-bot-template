@@ -52,6 +52,18 @@
         <article class="summary-card"><span>대화</span><strong id="conversation-summary-count">0</strong></article>
       </section>
 
+      <section class="readiness-panel" aria-labelledby="readiness-title">
+        <div class="readiness-heading">
+          <div>
+            <p class="eyebrow">Windows · Docker</p>
+            <h2 id="readiness-title">운영 준비 상태</h2>
+          </div>
+          <span id="readiness-overall" class="badge setup">확인 중</span>
+        </div>
+        <div id="readiness-checks" class="readiness-grid" aria-live="polite"></div>
+        <ul id="readiness-blockers" class="readiness-blockers" hidden></ul>
+      </section>
+
       <p id="notice" class="notice" role="status" aria-live="polite"></p>
 
       <section class="panel" aria-labelledby="settings-title">

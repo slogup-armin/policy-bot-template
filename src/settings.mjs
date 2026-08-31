@@ -27,6 +27,7 @@ class SettingsError extends Error {
 function createSettingsStore({ filePath }) {
   if (!filePath) throw new TypeError("settings file path is required");
   let writes = Promise.resolve();
+  let restartRequired = false;
 
   async function initialize(initialSettings = EMPTY_SETTINGS) {
     return serialize(async () => {
@@ -34,14 +35,16 @@ function createSettingsStore({ filePath }) {
       try {
         const settings = await readSettings(filePath);
         await chmod(filePath, 0o600);
-        return publicSettings(settings);
+        restartRequired = false;
+        return publicSettings(settings, restartRequired);
       } catch (error) {
         if (error?.code !== "ENOENT") throw storeFailure(error);
         const initial = normalizeSettings(typeof initialSettings === "function"
           ? await initialSettings()
           : initialSettings);
         await writeSettings(filePath, initial);
-        return publicSettings(initial);
+        restartRequired = false;
+        return publicSettings(initial, restartRequired);
       }
     });
   }
@@ -50,7 +53,7 @@ function createSettingsStore({ filePath }) {
     await writes;
     try {
       const settings = await readSettings(filePath);
-      return structuredClone(secrets ? settings : publicSettings(settings));
+      return structuredClone(secrets ? settings : publicSettings(settings, restartRequired));
     } catch (error) {
       throw storeFailure(error);
     }
@@ -62,6 +65,7 @@ function createSettingsStore({ filePath }) {
       const network = mergeNetwork(current.network, patch);
       const next = normalizeSettings({ ...current, network });
       await writeSettings(filePath, next);
+      restartRequired = true;
       return publicSettings(next).network;
     });
   }
@@ -78,7 +82,8 @@ function createSettingsStore({ filePath }) {
         projects: [...current.projects, project],
       });
       await writeSettings(filePath, next);
-      return publicProject(project, current.network);
+      restartRequired = true;
+      return publicProject(project, current.network, restartRequired);
     });
   }
 
@@ -93,7 +98,8 @@ function createSettingsStore({ filePath }) {
       projects[index] = project;
       const next = normalizeSettings({ ...current, projects });
       await writeSettings(filePath, next);
-      return publicProject(project, current.network);
+      restartRequired = true;
+      return publicProject(project, current.network, restartRequired);
     });
   }
 
@@ -106,6 +112,7 @@ function createSettingsStore({ filePath }) {
       }
       const next = normalizeSettings({ ...current, projects });
       await writeSettings(filePath, next);
+      restartRequired = true;
     });
   }
 
@@ -440,25 +447,28 @@ function mergeProject(current, patch) {
   };
 }
 
-function publicSettings(settings) {
+function publicSettings(settings, restartRequired = false) {
   return {
     version: settings.version,
     network: {
       ngrokDomain: settings.network.ngrokDomain,
       ngrokAuthtokenConfigured: Boolean(settings.network.ngrokAuthtoken),
     },
-    projects: settings.projects.map((project) => publicProject(project, settings.network)),
+    projects: settings.projects.map((project) => (
+      publicProject(project, settings.network, restartRequired)
+    )),
+    restartRequired,
   };
 }
 
-function publicProject(project, network) {
+function publicProject(project, network, restartRequired = false) {
   const { password, ...teams } = project.teams;
   const host = network.ngrokDomain;
   return {
     ...project,
     teams: { ...teams, passwordConfigured: Boolean(password) },
     messagingEndpoint: host ? `https://${host}${project.messagingPath}` : null,
-    restartRequired: true,
+    restartRequired,
   };
 }
 

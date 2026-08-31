@@ -18,6 +18,7 @@
 
 - Git credential helper 또는 SSH agent 설정
 - 개인 홈과 다른 절대 경로의 `POLICY_BOT_CODEX_HOME`
+- 로컬 smoke에서만 개인 로그인을 재사용할 때 `POLICY_BOT_ALLOW_PERSONAL_CODEX_HOME_FOR_LOCAL_TEST=true`; 운영에서는 설정하지 않는다.
 - 새 SQLite의 최초 기본 계정 `POLICY_BOT_CODEX_ACCOUNT_ID`
 - 관리자 listener의 `POLICY_BOT_ADMIN_HOST`, `POLICY_BOT_ADMIN_PORT`, `POLICY_BOT_ADMIN_ALLOWED_HOSTS`
 - 선택적인 32바이트 이상 `POLICY_BOT_ADMIN_TOKEN`

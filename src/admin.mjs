@@ -21,6 +21,72 @@ class AdminRequestError extends Error {
   }
 }
 
+function operationalReadiness({ settings, accounts, runtime = {} }) {
+  const enabledProjects = settings.projects.filter(({ enabled }) => enabled);
+  const blockers = [];
+  const requiredAccounts = new Set(enabledProjects.map(({ codexAccountId }) => codexAccountId));
+  const availableAccounts = new Set(accounts
+    .filter(({ status }) => status === "ready" || status === "draining")
+    .map(({ id }) => id));
+  const unavailableAccounts = [...requiredAccounts].filter((id) => !availableAccounts.has(id));
+
+  let botStatus = "ready";
+  let botSummary = "Teams listener 실행 중";
+  if (!enabledProjects.length) {
+    botStatus = "setup";
+    botSummary = "활성 프로젝트 없음";
+    blockers.push("활성 프로젝트를 추가하세요.");
+  } else if (settings.restartRequired) {
+    botStatus = "warning";
+    botSummary = "설정 변경 후 재시작 필요";
+    blockers.push("Teams 서버를 재시작해 변경 설정을 적용하세요.");
+  } else if (runtime.mode !== "teams" || !runtime.listening) {
+    botStatus = "blocked";
+    botSummary = "Teams listener 중지";
+    blockers.push("Teams 서버 실행 상태를 확인하세요.");
+  } else if (runtime.draining) {
+    botStatus = "warning";
+    botSummary = "종료 처리 중";
+    blockers.push("진행 중인 종료가 끝날 때까지 기다리세요.");
+  } else if (!runtime.ready) {
+    botStatus = "blocked";
+    botSummary = "Codex 사전 점검 실패";
+    blockers.push("Codex 계정 로그인과 sandbox 상태를 확인하세요.");
+  }
+
+  const sourceCount = enabledProjects.reduce((count, project) => count + project.sources.length, 0);
+  const checks = [
+    { id: "bot", label: "Bot", status: botStatus, summary: botSummary },
+    {
+      id: "codex",
+      label: "Codex",
+      status: !requiredAccounts.size ? "setup" : unavailableAccounts.length ? "blocked" : "ready",
+      summary: `${requiredAccounts.size - unavailableAccounts.length}/${requiredAccounts.size} 계정 준비`,
+    },
+    {
+      id: "git",
+      label: "Git",
+      status: enabledProjects.length && sourceCount ? "ready" : "setup",
+      summary: sourceCount ? `${sourceCount}개 source · 질문 시 동기화` : "source 미설정",
+    },
+    {
+      id: "ngrok",
+      label: "ngrok",
+      status: settings.network.ngrokDomain ? "ready" : "blocked",
+      summary: settings.network.ngrokDomain ? "도메인 설정됨 · 터널 별도 확인" : "도메인 미설정",
+    },
+  ];
+  if (unavailableAccounts.length) blockers.push("프로젝트의 Codex 계정을 연결하세요.");
+  if (!sourceCount && enabledProjects.length) blockers.push("정책과 코드 Git source를 추가하세요.");
+  if (!settings.network.ngrokDomain) blockers.push("ngrok 도메인을 설정하세요.");
+
+  return {
+    overall: !enabledProjects.length ? "setup" : blockers.length ? "attention" : "ready",
+    checks,
+    blockers,
+  };
+}
+
 function adminConfiguration(source = process.env) {
   const token = String(source.POLICY_BOT_ADMIN_TOKEN || "");
   if (token && (Buffer.byteLength(token, "utf8") < 32 || Buffer.byteLength(token, "utf8") > 256
@@ -46,6 +112,7 @@ function createAdminRequestHandler({
   inspectSource,
   token,
   verifyAccount,
+  runtimeStatus = () => ({}),
   allowedHosts = [],
   assetDirectory = ASSET_DIRECTORY,
 }) {
@@ -62,6 +129,7 @@ function createAdminRequestHandler({
   }
   if (typeof inspectSource !== "function") throw new TypeError("repository inspection is required");
   if (typeof verifyAccount !== "function") throw new TypeError("account verification is required");
+  if (typeof runtimeStatus !== "function") throw new TypeError("runtime status is required");
   const expectedToken = token ? tokenDigest(token) : null;
   const acceptedHosts = new Set([...LOOPBACK_HOSTS, ...allowedHosts]);
   const assets = new Map([
@@ -88,6 +156,16 @@ function createAdminRequestHandler({
 
       if (request.method === "GET" && url.pathname === "/api/admin/settings") {
         return sendJson(response, 200, { ok: true, data: await settings.get() });
+      }
+      if (request.method === "GET" && url.pathname === "/api/admin/readiness") {
+        return sendJson(response, 200, {
+          ok: true,
+          data: operationalReadiness({
+            settings: await settings.get(),
+            accounts: await sessions.listAccounts(),
+            runtime: runtimeStatus(),
+          }),
+        });
       }
       if (request.method === "POST" && url.pathname === "/api/admin/sources/inspect") {
         requireMutation(request, host);
@@ -240,6 +318,7 @@ async function startAdminServer({
   loginManager,
   settingsStore,
   verifyAccount,
+  runtimeStatus,
 } = {}) {
   const config = adminConfiguration(source);
   const settings = settingsStore || createSettingsStore({
@@ -268,6 +347,7 @@ async function startAdminServer({
     inspectSource,
     token: config.token,
     verifyAccount,
+    runtimeStatus,
     allowedHosts: config.allowedHosts,
   }));
   await listen(server, config.port, config.host);
@@ -463,5 +543,6 @@ export {
   AdminRequestError,
   adminConfiguration,
   createAdminRequestHandler,
+  operationalReadiness,
   startAdminServer,
 };

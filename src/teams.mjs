@@ -218,7 +218,8 @@ function supportedConversation(value) {
 function allowedActivity(activity, allowedUsers, allowedTeams) {
   return allowedUsers.has(activity.from?.aadObjectId)
     || (activity.conversation.conversationType === "channel"
-      && allowedTeams.has(activity.channelData?.team?.id));
+      && (allowedTeams.has(activity.channelData?.team?.id)
+        || allowedTeams.has(activity.channelData?.team?.aadGroupId)));
 }
 
 function idSet(values, name) {
@@ -261,6 +262,13 @@ async function main() {
   let adapter;
   let bots = [];
   let teamsStarted = false;
+  const state = {
+    mode: "teams",
+    configured: projects.length > 0,
+    ready: false,
+    listening: false,
+    draining: false,
+  };
   try {
     admin = await startAdminServer({
       accountEnvironment: runtime.accountEnvironment,
@@ -268,10 +276,10 @@ async function main() {
       sessions: runtime.sessions,
       settingsStore,
       verifyAccount: runtime.verifyAccount,
+      runtimeStatus: () => state,
     });
-    const configured = projects.length > 0;
-    let codexReady = configured;
-    if (configured) {
+    let codexReady = state.configured;
+    if (state.configured) {
       try {
         await runtime.preflight(projects.map(({ codexAccountId }) => codexAccountId));
       } catch {
@@ -279,7 +287,7 @@ async function main() {
         console.error("Policy Bot Codex preflight failed; admin repair mode");
       }
     }
-    const state = { configured, ready: codexReady, draining: false };
+    state.ready = codexReady;
     adapter = new ExpressAdapter();
     registerHealthRoute(adapter, state);
     bots = codexReady ? createProjectBots({
@@ -291,9 +299,10 @@ async function main() {
     const port = portNumber(process.env.TEAMS_PORT || "3978");
     await startTeamsApps({ adapter, bots, port });
     teamsStarted = true;
+    state.listening = true;
     console.log(bots.length
       ? `Policy Bot ${bots.length} Teams endpoint(s) listening on port ${port}`
-      : `Policy Bot ${configured ? "repair" : "setup"} mode listening on port ${port}`);
+      : `Policy Bot ${state.configured ? "repair" : "setup"} mode listening on port ${port}`);
     console.log(`Policy Bot admin endpoint listening on port ${admin.port}`);
     const shutdown = createTeamsShutdown({ admin, adapter, handlers: bots.map(({ handler }) => handler), state });
     for (const signal of ["SIGTERM", "SIGINT"]) {
@@ -331,7 +340,8 @@ function botCodexEnvironment(source = process.env, defaultHome = "") {
   if (!configured) throw new TypeError("POLICY_BOT_CODEX_HOME is required");
   if (!isAbsolute(configured)) throw new TypeError("POLICY_BOT_CODEX_HOME must be absolute");
   const botHome = resolve(configured);
-  if (source.HOME && botHome === resolve(source.HOME, ".codex")) {
+  if (source.HOME && botHome === resolve(source.HOME, ".codex")
+    && source.POLICY_BOT_ALLOW_PERSONAL_CODEX_HOME_FOR_LOCAL_TEST !== "true") {
     throw new TypeError("POLICY_BOT_CODEX_HOME must not use the personal Codex home");
   }
   return { ...source, HOME: botHome, CODEX_HOME: botHome };
