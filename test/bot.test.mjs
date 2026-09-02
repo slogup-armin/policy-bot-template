@@ -15,6 +15,7 @@ import {
   codexEnvironment,
   createCodexClientPool,
   createCodexQa,
+  QueueFullError,
   sessionKey,
   verifyCodexLogin,
   verifyCodexSandbox,
@@ -94,6 +95,12 @@ test("첫 질문을 저장하고 재시작 후 기존 Codex thread를 재개한�
     env: ENV,
     conversationId: "conversation-1",
   }));
+  const detail = await secondSessions.getConversation(sessionKey({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation-1",
+  }));
+  assert.equal(detail.turns.items[0].codexPrompt, secondCodex.calls[1].message);
   assert.deepEqual(turns.map(({ status, question, answer, threadId, basis }) => ({
     status,
     question,
@@ -116,6 +123,56 @@ test("첫 질문을 저장하고 재시작 후 기존 Codex thread를 재개한�
       basis: BASIS,
     },
   ]);
+});
+
+test("Codex 근거 section은 Teams 답변과 관리자 기록으로 분리한다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const sessions = createSessionStore({ filePath });
+  const qa = createCodexQa({
+    codex: fakeCodex({ finalResponse: "답변 본문\n근거: repositories/policy/README.md, 1234567" }),
+    repositories: fakeRepositories(root),
+    sessions,
+  });
+
+  const result = await qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "evidence",
+    message: "질문",
+  });
+
+  assert.equal(result.answer, "답변 본문");
+  assert.equal(result.evidence, "repositories/policy/README.md, 1234567");
+  const conversation = await sessions.getConversation(sessionKey({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "evidence",
+  }));
+  assert.equal(conversation.turns.items[0].answer, "답변 본문");
+  assert.equal(conversation.turns.items[0].evidence, "repositories/policy/README.md, 1234567");
+});
+
+test("기존 답변의 근거도 관리자 기록에서 분리해 보여준다", async () => {
+  const root = await temporaryDirectory();
+  const store = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  const key = sessionKey({ service: SERVICE, env: ENV, conversationId: "legacy-evidence" });
+  const { turnId } = await store.startTurn(key, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "legacy-evidence",
+    question: "기존 질문",
+    createdAt: "2026-07-30T00:00:00.000Z",
+  });
+  await store.finishTurn(turnId, {
+    answer: "기존 답변\n근거: 기존 파일",
+    completedAt: "2026-07-30T00:00:01.000Z",
+    session: { threadId: "thread-1", basis: BASIS, updatedAt: "2026-07-30T00:00:01.000Z" },
+  });
+
+  const conversation = await store.getConversation(key);
+  assert.equal(conversation.turns.items[0].answer, "기존 답변");
+  assert.equal(conversation.turns.items[0].evidence, "기존 파일");
 });
 
 test("Teams event claim은 재시작 후 Codex 재실행을 막고 전달 상태를 남긴다", async () => {
@@ -200,7 +257,35 @@ test("Teams event claim은 재시작 후 Codex 재실행을 막고 전달 상태
   assert.equal(detail.turns.items[0].deliveryStatus, "delivered");
 });
 
-test("같은 scope의 동시 질문을 직렬화한다", async () => {
+test("Teams 시작 메시지 activity ID를 pending event에 저장한다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const store = createSessionStore({ filePath });
+  const key = sessionKey({ service: SERVICE, env: ENV, conversationId: "ack" });
+  const eventKey = "e".repeat(64);
+  const { turnId } = await store.startTurn(key, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "ack",
+    question: "질문",
+    createdAt: "2026-07-30T00:00:00.000Z",
+    eventKey,
+  });
+
+  await store.setTeamsAckActivity(eventKey, "ack-activity-1", "2026-07-30T00:00:01.000Z");
+  const database = new DatabaseSync(filePath);
+  assert.equal(database.prepare("SELECT ack_activity_id FROM teams_events WHERE event_key = ?")
+    .get(eventKey).ack_activity_id, "ack-activity-1");
+  database.close();
+  await store.finishTurn(turnId, { completedAt: "2026-07-30T00:00:02.000Z" });
+  await store.finishTeamsEvent(eventKey, "delivered", "2026-07-30T00:00:02.000Z");
+  await assert.rejects(
+    store.setTeamsAckActivity(eventKey, "ack-activity-2", "2026-07-30T00:00:03.000Z"),
+    SessionStoreError,
+  );
+});
+
+test("같은 대화의 동시 질문만 직렬화한다", async () => {
   const root = await temporaryDirectory();
   const codex = fakeCodex({ waitForRelease: true });
   const qa = createCodexQa({
@@ -212,14 +297,14 @@ test("같은 scope의 동시 질문을 직렬화한다", async () => {
   const first = qa.ask({
     service: SERVICE,
     env: ENV,
-    conversationId: "first",
+    conversationId: "same-conversation",
     message: "첫 질문",
   });
   await codex.started;
   const second = qa.ask({
     service: SERVICE,
     env: ENV,
-    conversationId: "second",
+    conversationId: "same-conversation",
     message: "둘째 질문",
   });
   assert.equal(codex.calls.filter(({ type }) => type === "run").length, 1);
@@ -228,8 +313,99 @@ test("같은 scope의 동시 질문을 직렬화한다", async () => {
 
   assert.deepEqual(codex.calls.filter(({ type }) => type === "run").map(({ id }) => id), [
     "thread-1",
-    "thread-2",
+    "thread-1",
   ]);
+});
+
+test("프로젝트 batch는 Git을 한 번 동기화하고 최대 5개를 병렬 실행한다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  const calls = [];
+  const resolvers = [];
+  let syncCalls = 0;
+  let active = 0;
+  let maxActive = 0;
+  const codex = {
+    startThread(options) {
+      const id = `thread-${calls.filter(({ type }) => type === "start").length + 1}`;
+      calls.push({ type: "start", id, options });
+      return {
+        id,
+        async run(message) {
+          calls.push({ type: "run", id, message });
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          return new Promise((resolve) => {
+            resolvers.push(() => {
+              active -= 1;
+              resolve({ finalResponse: "답변", usage: null });
+            });
+          });
+        },
+      };
+    },
+  };
+  const repositories = {
+    async sync() {
+      syncCalls += 1;
+      return { basis: BASIS, workingDirectory: root };
+    },
+  };
+  const qa = createCodexQa({ codex, repositories, sessions });
+  const questions = Array.from({ length: 7 }, (_, index) => qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: `batch-${index}`,
+    message: `질문 ${index}`,
+  }));
+
+  await waitFor(() => calls.filter(({ type }) => type === "run").length === 5);
+  assert.equal(syncCalls, 1);
+  assert.equal(active, 5);
+  assert.equal(maxActive, 5);
+  const database = new DatabaseSync(join(root, "sessions.sqlite"));
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM turns WHERE execution_status = 'processing'").get().count, 5);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM turns WHERE execution_status = 'queued'").get().count, 2);
+  database.close();
+
+  while (resolvers.length) resolvers.shift()();
+  await waitFor(() => calls.filter(({ type }) => type === "run").length === 7);
+  while (resolvers.length) resolvers.shift()();
+  await Promise.all(questions);
+  assert.equal(maxActive, 5);
+
+  const next = qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "next-batch",
+    message: "다음 질문",
+  });
+  await waitFor(() => calls.filter(({ type }) => type === "run").length === 8);
+  while (resolvers.length) resolvers.shift()();
+  await next;
+  assert.equal(syncCalls, 2);
+});
+
+test("프로젝트 batch 대기 큐가 가득 차면 Codex를 호출하지 않고 거부한다", async () => {
+  const root = await temporaryDirectory();
+  const codex = fakeCodex({ waitForRelease: true });
+  const qa = createCodexQa({
+    codex,
+    repositories: fakeRepositories(root),
+    sessions: createSessionStore({ filePath: join(root, "sessions.sqlite") }),
+    maxConcurrent: 1,
+    maxQueued: 1,
+  });
+  const first = qa.ask({ service: SERVICE, env: ENV, conversationId: "full-1", message: "첫 질문" });
+  await codex.started;
+  const second = qa.ask({ service: SERVICE, env: ENV, conversationId: "full-2", message: "둘째 질문" });
+  await assert.rejects(
+    qa.ask({ service: SERVICE, env: ENV, conversationId: "full-3", message: "셋째 질문" }),
+    QueueFullError,
+  );
+  codex.release();
+  await Promise.all([first, second]);
+  assert.equal(codex.calls.filter(({ type }) => type === "run").length, 2);
 });
 
 test("basis가 바뀌면 기존 thread를 재개하지 않는다", async () => {
@@ -305,6 +481,89 @@ test("읽기 가이드를 prompt에 넣고 가이드 hash가 바뀌면 thread를
   });
   assert.equal(result.rotated, true);
   assert.deepEqual(secondCodex.calls.map(({ type }) => type), ["start", "run"]);
+});
+
+test("예약어 참조 범위를 turn prompt에 넣고 기존 Codex thread를 재개한다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  const guide = {
+    instructions: "정책을 먼저 읽는다.",
+    entries: [
+      {
+        source: "policy",
+        role: "policy",
+        path: "docs/policy.md",
+        workspacePath: "policy/docs/policy.md",
+        readWhen: "항상",
+        note: "정책",
+      },
+      {
+        source: "frontend",
+        role: "frontend",
+        path: "src",
+        workspacePath: "repositories/frontend/src",
+        readWhen: "화면 질문",
+        note: "프론트",
+      },
+      {
+        source: "backend",
+        role: "backend",
+        path: "src",
+        workspacePath: "repositories/backend/src",
+        readWhen: "API 질문",
+        note: "백엔드",
+      },
+    ],
+  };
+  const repositories = {
+    async sync() {
+      return { workingDirectory: root, basis: BASIS, guide };
+    },
+  };
+  const codex = fakeCodex();
+  const qa = createCodexQa({ codex, repositories, sessions });
+
+  await qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "reserved-conversation",
+    message: "화면 오류를 알려줘",
+    originalMessage: "-f 화면 오류를 알려줘",
+    sourceNames: ["policy", "frontend"],
+  });
+  const firstPrompt = codex.calls.find(({ type }) => type === "run").message;
+  assert.match(firstPrompt, /이번 turn 참조 범위:[\s\S]*repositories\/frontend/);
+  assert.match(firstPrompt, /repositories\/frontend: c{40}/);
+  assert.doesNotMatch(firstPrompt, /repositories\/backend: b{40}/);
+  assert.match(firstPrompt, /repositories\/frontend\/src/);
+  assert.doesNotMatch(firstPrompt, /repositories\/backend\/src/);
+  assert.doesNotMatch(firstPrompt, /질문:\n-f 화면/);
+  assert.match(firstPrompt, /질문:\n화면 오류를 알려줘/);
+
+  const second = await qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "reserved-conversation",
+    message: "정책 근거는?",
+    originalMessage: "정책 근거는?",
+    sourceNames: ["policy"],
+  });
+  assert.equal(second.resumed, true);
+  assert.deepEqual(codex.calls.map(({ type }) => type), ["start", "run", "resume", "run"]);
+  const secondPrompt = codex.calls.at(-1).message;
+  assert.match(secondPrompt, /이번 turn 참조 범위:\n- policy/);
+  assert.doesNotMatch(secondPrompt, /repositories\/frontend/);
+  assert.doesNotMatch(secondPrompt, /repositories\/backend/);
+  assert.match(secondPrompt, /질문:\n정책 근거는\?/);
+
+  const detail = await sessions.getConversation(sessionKey({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "reserved-conversation",
+  }));
+  assert.equal(detail.turns.items[0].question, "정책 근거는?");
+  assert.equal(detail.turns.items[0].codexPrompt, secondPrompt);
+  assert.equal(detail.turns.items[1].question, "-f 화면 오류를 알려줘");
 });
 
 test("기본 계정을 바꿔도 기존 대화는 원래 Codex 계정을 재개한다", async () => {
@@ -388,6 +647,57 @@ test("기본 계정을 바꿔도 기존 대화는 원래 Codex 계정을 재개�
     .map(({ question }) => question), ["후속 질문", "첫 질문"]);
   assert.equal(Object.hasOwn(detail.turns.items[0], "threadId"), false);
   assert.equal(Object.hasOwn(detail.turns.items[0], "basis"), false);
+});
+
+test("특정 정책 커밋을 지정하면 Codex 프롬프트가 대상 diff를 읽도록 한다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const codex = fakeCodex();
+  const sessions = createSessionStore({ filePath });
+  const qa = createCodexQa({ codex, repositories: fakeRepositories(root), sessions });
+  const commitId = "2f31c2c0a699c5565fc125fda44ca12cd0fe9ca2";
+
+  await qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "commit-conversation",
+    message: "해당 정책 커밋의 변경 내용을 요약해줘.",
+    originalMessage: `-c ${commitId}`,
+    sourceNames: ["policy"],
+    commitId,
+  });
+
+  const prompt = codex.calls.find(({ type }) => type === "run").message;
+  assert.ok(prompt.includes(`policy target commit: ${commitId}`));
+  assert.ok(prompt.includes(`git -C policy show --stat --oneline ${commitId}`));
+  assert.ok(prompt.includes(`git -C policy diff ${commitId}^ ${commitId} -- pharma/`));
+  assert.match(prompt, /질문:\n해당 정책 커밋의 변경 내용을 요약해줘\./);
+});
+
+test("대화 목록은 프로젝트 scope로 필터한다", async () => {
+  const root = await temporaryDirectory();
+  const store = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  await store.startTurn(sessionKey({ service: "orders", env: "dev", conversationId: "one" }), {
+    service: "orders",
+    env: "dev",
+    conversationId: "one",
+    question: "주문 질문",
+    createdAt: "2026-07-30T00:00:00.000Z",
+  });
+  await store.startTurn(sessionKey({ service: "billing", env: "prod", conversationId: "two" }), {
+    service: "billing",
+    env: "prod",
+    conversationId: "two",
+    question: "결제 질문",
+    createdAt: "2026-07-30T00:00:01.000Z",
+  });
+
+  const filtered = await store.listConversations({ service: "orders", env: "dev" });
+  assert.equal(filtered.total, 1);
+  assert.equal(filtered.items[0].conversationId, "one");
+  const serviceOnly = await store.listConversations({ service: "billing" });
+  assert.equal(serviceOnly.total, 1);
+  assert.equal(serviceOnly.items[0].env, "prod");
 });
 
 test("요청한 프로젝트 계정만 새 대화에 배정한다", async () => {
@@ -525,8 +835,9 @@ test("Codex 제한 시간을 전용 오류로 반환한다", async () => {
   const root = await temporaryDirectory();
   const filePath = join(root, "sessions.sqlite");
   const sessions = createSessionStore({ filePath });
+  const codex = fakeCodex({ waitForAbort: true });
   const qa = createCodexQa({
-    codex: fakeCodex({ waitForAbort: true }),
+    codex,
     repositories: fakeRepositories(root),
     sessions,
     timeoutMs: 1,
@@ -546,6 +857,7 @@ test("Codex 제한 시간을 전용 오류로 반환한다", async () => {
     env: ENV,
     conversationId: "timeout",
   }));
+  assert.equal(turns[0].codexPrompt, codex.calls.find(({ type }) => type === "run").message);
   assert.deepEqual(turns.map(({ status, question, answer, threadId, basis }) => ({
     status,
     question,
@@ -711,7 +1023,7 @@ test("개발용 SQLite v2 schema를 자동 변경하지 않는다", async () => 
   unchanged.close();
 });
 
-test("운영 SQLite v3 schema를 데이터 보존하며 v4로 이관한다", async () => {
+test("운영 SQLite v3 schema를 데이터 보존하며 최신 schema로 이관한다", async () => {
   const root = await temporaryDirectory();
   const filePath = join(root, "sessions.sqlite");
   const key = sessionKey({ service: SERVICE, env: ENV, conversationId: "migrated" });
@@ -732,12 +1044,44 @@ test("운영 SQLite v3 schema를 데이터 보존하며 v4로 이관한다", asy
   await migratedStore.initialize();
 
   const migrated = new DatabaseSync(filePath);
-  assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 4);
+  assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 8);
   assert.equal(migrated.prepare("SELECT count(*) AS count FROM teams_events").get().count, 0);
+  assert.equal(migrated.prepare("PRAGMA table_info(teams_events)").all()
+    .some(({ name }) => name === "ack_activity_id"), true);
   assert.equal(migrated.prepare("SELECT count(*) AS count FROM turns").get().count, 1);
+  assert.equal(migrated.prepare("SELECT codex_prompt FROM turns").get().codex_prompt, null);
+  assert.equal(migrated.prepare("SELECT evidence FROM turns").get().evidence, null);
   assert.equal(migrated.prepare("SELECT account_id FROM conversations WHERE session_key = ?")
     .get(key).account_id, "account-a");
   migrated.close();
+});
+
+test("재시작 복구는 queued와 processing turn을 interrupted로 남긴다", async () => {
+  const root = await temporaryDirectory();
+  const filePath = join(root, "sessions.sqlite");
+  const store = createSessionStore({ filePath });
+  const key = sessionKey({ service: SERVICE, env: ENV, conversationId: "interrupted" });
+  const first = await store.startTurn(key, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "interrupted",
+    question: "첫 질문",
+    createdAt: "2026-07-30T00:00:00.000Z",
+  });
+  await store.markTurnProcessing(first.turnId);
+  await store.startTurn(key, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "interrupted",
+    question: "둘째 질문",
+    createdAt: "2026-07-30T00:00:01.000Z",
+  });
+
+  const restarted = createSessionStore({ filePath });
+  await restarted.initialize();
+  assert.equal(await restarted.interruptPendingTurns(), 2);
+  const conversation = await restarted.getConversation(key);
+  assert.deepEqual(conversation.turns.items.map(({ status }) => status), ["interrupted", "interrupted"]);
 });
 
 test("Codex 자식 환경에서 일반 secret을 제외한다", () => {
@@ -1009,6 +1353,14 @@ async function temporaryDirectory() {
   return path;
 }
 
+async function waitFor(predicate) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail("condition was not met");
+}
+
 function chatBody(message) {
   return JSON.stringify({
     service: SERVICE,
@@ -1030,7 +1382,12 @@ function fakeRepositories(workingDirectory, initialBasis = BASIS) {
   };
 }
 
-function fakeCodex({ missingThreadId = null, waitForAbort = false, waitForRelease = false } = {}) {
+function fakeCodex({
+  missingThreadId = null,
+  waitForAbort = false,
+  waitForRelease = false,
+  finalResponse = "답변",
+} = {}) {
   const calls = [];
   let release;
   let markStarted;
@@ -1055,7 +1412,7 @@ function fakeCodex({ missingThreadId = null, waitForAbort = false, waitForReleas
         });
       }
       if (waitForRelease && calls.filter(({ type }) => type === "run").length === 1) await gate;
-      return { finalResponse: "답변", usage: null };
+      return { finalResponse, usage: null };
     };
     return value;
   }
@@ -1081,19 +1438,23 @@ function readOnlyOptions(workingDirectory) {
     skipGitRepoCheck: true,
     webSearchMode: "disabled",
     approvalPolicy: "never",
+    model: "gpt-5.6-luna",
+    modelReasoningEffort: "high",
   };
 }
 
 function readTurns(filePath, key) {
   const database = new DatabaseSync(filePath);
   const rows = database.prepare(`SELECT
-      status, question, answer, thread_id, basis_json
+      status, question, codex_prompt, answer, evidence, thread_id, basis_json
     FROM turns WHERE session_key = ? ORDER BY id`).all(key);
   database.close();
   return rows.map((row) => ({
     status: row.status,
     question: row.question,
+    codexPrompt: row.codex_prompt,
     answer: row.answer,
+    evidence: row.evidence,
     threadId: row.thread_id,
     basis: row.basis_json === null ? null : JSON.parse(row.basis_json),
   }));

@@ -8,7 +8,7 @@
 프로젝트와 회사 공통 네트워크 값은 관리자 웹에서 입력하고 `DATA_DIR/settings.json`에 저장한다.
 
 - 회사 공통: ngrok domain, ngrok authtoken
-- 프로젝트: 이름·활성 상태, Teams app ID·Tenant ID·client secret 값, 사용자·Team allowlist
+- 프로젝트: 이름·활성 상태, Teams app ID·Tenant ID·client secret 값
 - source: 이름, `policy/backend/frontend` 역할, Git URL, branch
 - 읽기 가이드: 공통 지침, source별 파일·폴더 경로, 읽는 조건, 메모
 
@@ -63,28 +63,28 @@ openssl rand -hex 32
 - 추가 계정 device login
 - 프로젝트별 Codex 계정 선택
 - `ready/draining`과 기본 계정 변경
-- Teams conversation ID, 질문·답변 원문 조회
+- Teams conversation ID, 질문·실제 Codex 프롬프트·답변 원문 조회
 
 기본 계정 지정과 `draining` 계정의 배정 재개 직전에 로그인·sandbox를 다시 검사하며 실패하면 상태를 바꾸지 않는다. 운영 공유 전 SSO와 관리·열람 역할을 분리한다.
 
 ## 시작 절차
 
 1. `settings.json`을 읽는다. 파일이 없을 때만 기존 프로젝트 파일과 환경변수를 가져온다.
-2. URL-safe 프로젝트명·Teams app ID·endpoint·활성 scope 중복과 필수 Teams·Git·allowlist 값을 검증한다.
+2. URL-safe 프로젝트명·Teams app ID·endpoint·활성 scope 중복과 필수 Teams·Git 값을 검증한다.
 3. 데이터 디렉터리와 세션 파일을 열어 기본 계정과 기존 계정 고정을 읽는다.
 4. 관리자 listener를 항상 시작한다.
 5. 활성 프로젝트가 있으면 각 프로젝트에 지정된 Codex 계정의 로그인·sandbox를 검증한다.
 6. 검증에 성공하면 프로젝트별 Teams App route를 등록하고 공유 HTTP listener를 한 번 시작한다. 실패하면 관리자 repair mode와 health 503을 유지한다.
 
-프로젝트가 없으면 setup mode와 health 200으로 관리자 입력을 기다린다. 초기 운영 clone은 첫 질문에서 수행된다. 관리자 `Git 확인`은 그 전에 별도 임시 shallow clone으로 연결과 tracked tree를 검사한다. private Git credential과 전용 Codex 로그인 자동 bootstrap은 아직 없으며 실제 private 저장소 E2E도 실행하지 않았다.
+프로젝트가 없으면 setup mode와 health 200으로 관리자 입력을 기다린다. 초기 운영 clone은 첫 질문에서 수행된다. 관리자 `Git 확인`은 그 전에 별도 임시 shallow clone으로 연결과 tracked tree를 검사한다. 공통 Git 토큰은 HTTPS `clone`·`fetch`에만 전달한다. 전용 Codex 로그인 자동 bootstrap과 실제 private 저장소 E2E는 아직 실행하지 않았다.
 
 ## Git 갱신 규칙
 
 - 관리자 확인은 checkout 없는 임시 shallow clone에서 일반 tracked 파일과 폴더만 최대 10,000개 열거한다. symlink·submodule은 제외하고 임시 clone은 삭제한다.
-- 최초 생성은 빈 임시 경로에 clone한 뒤 최종 경로로 rename한다.
+- 최초 생성은 빈 임시 경로에 clone한 뒤 최종 경로로 rename한다. 유휴 프로젝트의 첫 질문에서 batch당 한 번만 동기화하고, batch가 끝날 때까지 checkout commit을 고정한다.
 - 기존 clone은 worktree root, Git common directory, remote, branch가 설정값과 같은지 먼저 확인한다.
 - scope에 설정되지 않은 파일이나 잔존 저장소가 있으면 답하지 않는다.
-- `fetch` 후 `pull --ff-only`만 허용한다.
+- `fetch` 후 원격 추적 ref를 `merge --ff-only`한다.
 - dirty checkout, rebase, merge, reset, 자동 충돌 해결은 금지한다.
 - 일부 저장소만 갱신된 경우 해당 scope를 실패 상태로 두고 답변하지 않는다.
 - 선택한 읽기 경로가 실제 source 안에 존재하고 symlink가 아닌지 확인한다.
@@ -94,10 +94,10 @@ openssl rand -hex 32
 
 ## 세션 운영
 
-- 계정 ID·상태·기본값, 대화별 고정 계정, 세션 매핑과 질문·답변·실행 상태는 로컬 persistent volume의 `sessions.sqlite`에 transaction으로 저장한다. 인증정보는 계정 홈에만 둔다. WAL, foreign key 검사, 잠금 대기를 활성화한다.
+- 계정 ID·상태·기본값, 대화별 고정 계정, 세션 매핑과 Teams 질문·실제 Codex 프롬프트·답변·실행 상태는 로컬 persistent volume의 `sessions.sqlite`에 transaction으로 저장한다. 인증정보는 계정 홈에만 둔다. WAL, foreign key 검사, 잠금 대기를 활성화한다.
 - 실행 중인 DB 파일 하나만 복사하지 않는다. 프로세스를 멈추거나 SQLite가 보장하는 백업 절차를 사용한다.
-- schema v4는 v3의 기존 row를 검증한 뒤 `teams_events`만 transaction으로 추가한다. 배포 전 프로세스를 멈추거나 SQLite가 보장하는 방식으로 DB·WAL을 안전하게 백업한다. v1·v2는 계속 거부하고 기존 `sessions.json`은 무시한다.
-- v4 DB는 v3 바이너리로 rollback할 수 없다. 코드 rollback은 이관 전 백업을 복원할 때만 수행한다.
+- schema v8은 v3·v4의 기존 row를 검증한 뒤 `teams_events`, 실행 상태, `codex_prompt`, `evidence`, 시작 메시지 activity ID column을 순차 transaction으로 추가한다. 배포 전 프로세스를 멈추거나 SQLite가 보장하는 방식으로 DB·WAL을 안전하게 백업한다. v1·v2는 계속 거부하고 기존 `sessions.json`은 무시한다.
+- v8 DB는 v3·v4·v5·v6·v7 바이너리로 rollback할 수 없다. 코드 rollback은 이관 전 백업을 복원할 때만 수행한다.
 - 현재 자동 만료·사용자 삭제 기능이 없다. Teams 운영 전 대화·turn·Codex thread·백업의 보관 기간과 삭제 범위를 정하고 함께 구현한다. Git clone은 삭제 대상이 아니다.
 - 세션 저장소 손상 시 자동 초기화하지 않는다. 원본을 보존하고 서비스 준비 상태를 실패로 표시한다.
 
@@ -108,9 +108,9 @@ openssl rand -hex 32
 | 항목 | 기본값 | 변경 조건 |
 | --- | ---: | --- |
 | 질문 길이 | 8 KiB | 실제 정상 질문이 반복 거부될 때 |
-| Codex turn timeout | 120초 | 저장소 규모별 측정 후 |
-| scope별 Codex 실행 | 1개 | immutable checkout이 필요해질 때 재설계 |
-| Teams 처리 중 요청 | 프로젝트 봇당 3개 | 전체 Codex 부하 측정 후 전역 상한 검토 |
+| Codex turn timeout | 600초 | 실제 timeout 빈도와 부하 측정 후 |
+| 프로젝트별 Codex 실행 | 5개 | 계정·호스트 부하가 확인될 때 조정 |
+| 프로젝트별 대기 큐 | 50개 | 혼잡 빈도와 메모리 사용량 확인 후 |
 | Teams 중복 event hot cache | 10분, 최대 1,000개 | 영속 claim이 기준이며 재전송 패턴 측정 후 조정 |
 | Git 확인 | 동시에 1개, 결과 10,000경로 | 대형 monorepo 요구가 확인될 때 |
 | 세션 만료 | 미구현 | Teams 운영 전 보관 정책 결정 |
@@ -129,9 +129,9 @@ openssl rand -hex 32
 - 실행 시간, 상태, 안전한 오류 분류
 - 가능하면 Codex usage 요약
 
-미기록:
+애플리케이션 로그에 미기록:
 
-- 질문·답변 본문
+- 질문·실제 Codex 프롬프트·답변 본문·근거(SQLite 대화 기록에는 저장)
 - 사용자 표시 이름과 이메일
 - token, credential, Git URL
 - Codex 원시 stderr
@@ -165,11 +165,11 @@ openssl rand -hex 32
 - 현재 배포 금지다. Docker/Linux의 bubblewrap·user namespace 동작과 image build가 검증되지 않았다.
 - 앱 image와 dependency lockfile을 함께 버전 관리한다.
 - 배포 전 테스트, image build, read-only sandbox 확인과 `settings.json`·SQLite 안전 백업을 실행한다.
-- v4 이관 후 v3 image만 되돌리지 않는다. 필요하면 서비스를 멈추고 이관 전 DB 백업과 v3 image를 함께 복원한다. clone volume은 삭제하지 않는다.
+- v6 이관 후 v3·v4·v5 image만 되돌리지 않는다. 필요하면 서비스를 멈추고 이관 전 DB 백업과 호환 image를 함께 복원한다. clone volume은 삭제하지 않는다.
 
 ## 미확정 사항
 
-- private Git credential과 전용 Codex 로그인 자동 bootstrap
+- 전용 Codex 로그인 자동 bootstrap
 - 실제 private 저장소·Codex·Teams 요청 서명·응답 E2E
 - Docker image build와 Linux container sandbox preflight
 - 실제 운영 세션 만료와 동시 실행 수는 부하 측정이 필요하다.

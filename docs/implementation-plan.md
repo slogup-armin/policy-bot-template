@@ -12,9 +12,9 @@
 - Codex turn은 read-only이고 shell/web network가 비활성화된다.
 - Teams 운영 전 Bot 전용 `CODEX_HOME`으로 개인 MCP·session을 격리한다.
 - Git 갱신 실패 시 오래된 checkout으로 답하지 않는다.
-- 같은 대화의 동시 질문은 순서대로 한 번씩 처리한다.
+- 같은 conversation의 동시 질문은 순서대로 처리하고, 프로젝트의 다른 conversation은 최대 5개를 병렬 실행한다.
 - 기본 계정이 바뀌어도 기존 대화는 고정 계정과 thread를 유지한다.
-- 회사 공통 프로세스에서 프로젝트별 Teams App·allowlist·Git source를 분리한다.
+- 회사 공통 프로세스에서 프로젝트별 Teams App·Git source를 분리한다.
 - 관리자가 Git tracked 파일·폴더와 구조화된 읽기 가이드를 선택한다.
 
 ## 1단계: 로컬 REST Q&A
@@ -100,11 +100,11 @@
 
 - single-tenant webhook 인증
 - 1:1 DM과 명시적 `@mention`만 처리
-- 사용자·팀 allowlist 필수
+- single-tenant tenant 인증과 channel/group bot mention
 - Teams `conversationId`를 세션 키로 사용
 - 동일 대화 직렬화와 전체 Codex 동시 실행 제한
-- 중복 event 제거, 처리 중 3건 상한
-- typing, proactive 성공 응답, 안전한 오류 응답
+- 중복 event 제거, 프로젝트별 5개 병렬·50개 대기 batch
+- 작업 시작 메시지, 같은 메시지 수정 방식의 성공 응답, 안전한 오류 응답
 
 검증:
 
@@ -114,7 +114,7 @@
 
 2026-07-31 검증 결과:
 
-- Teams 단위 테스트에서 tenant·allowlist·mention·중복·상한·오류 은닉을 확인했다.
+- Teams 단위 테스트에서 tenant·mention·중복·상한·오류 은닉을 확인했다.
 - 실제 Teams app 등록, 서명된 webhook 인증, proactive 전송 E2E는 실행하지 않았다.
 
 ## 4단계: 컨테이너 운영
@@ -164,7 +164,7 @@
 
 1. 세션 매핑을 신규 SQLite 저장소로 교체 — 완료, `sessions.json` 가져오기 없음
 2. 계정별 `CODEX_HOME`과 신규 대화의 계정 고정 — 완료, SQLite 기본 계정 유지
-3. 질문·답변·실행 상태와 Teams 전달 상태 저장 — 완료
+3. Teams 질문·실제 Codex 프롬프트·답변·실행 상태와 Teams 전달 상태 저장 — 완료
 4. device login·계정 상태/기본값 변경과 대화 조회 관리자 웹 — 완료
 5. Teams event 영속 claim과 재시작 중복 방지 — 완료
 
@@ -181,7 +181,7 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 - Docker와 같은 Node 22.23 계열에서 내장 `node:sqlite` CRUD 확인
 - app-server device login 완료·취소·검증 실패와 secret 미노출 확인
 - 관리자 token·loopback·same-origin 경계, 계정 변경, 대화 목록·상세 확인
-- v3→v4 additive migration, v1·v2 거부와 Teams event 재시작 중복 방지 확인
+- v3·v4→v5→v6→v7→v8 additive migration, v1·v2 거부와 Teams event 재시작 중복 방지 확인
 - 관리자 목록·상세의 `pending/delivered/delivery_failed` 표시 확인
 
 ## 6단계: 프로젝트별 봇과 관리자 설정
@@ -194,7 +194,7 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 
 - `DATA_DIR/settings.json` 원자 저장, secret 마스킹, 기존 정적 설정 최초 1회 이전
 - 프로젝트 CRUD와 회사 공통 ngrok 값 입력
-- 프로젝트별 Teams App 자격 증명·allowlist·고유 messaging endpoint
+- 프로젝트별 Teams App 자격 증명·고유 messaging endpoint
 - 프로젝트별 Codex 계정 선택과 무자동 전환
 - 여러 Teams App의 route 등록과 HTTP adapter 단일 lifecycle
 - 정책·backend·frontend source N개와 구조화된 읽기 가이드

@@ -10,12 +10,14 @@ import {
   rm,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const IDENTIFIER = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const MAX_INSPECTION_ENTRIES = 10_000;
+const GIT_ASKPASS = fileURLToPath(new URL("../bin/policy-bot-git-askpass", import.meta.url));
 
 class ProjectNotFoundError extends Error {
   constructor() {
@@ -45,6 +47,7 @@ async function loadProjects(filePath) {
 
 function createRepositoryManager({
   dataDirectory,
+  gitToken = "",
   projects,
   runGitCommand = runGit,
 }) {
@@ -62,7 +65,11 @@ function createRepositoryManager({
     if (!project) throw new ProjectNotFoundError();
     const runGitWithSignal = (args, cwd, options = {}) => {
       signal?.throwIfAborted();
-      return runGitCommand(args, cwd, { ...options, signal });
+      return runGitCommand(args, cwd, {
+        ...options,
+        ...(gitNetworkCommand(args) && gitToken ? { gitToken } : {}),
+        signal,
+      });
     };
 
     try {
@@ -81,6 +88,7 @@ function createRepositoryManager({
 
 async function inspectRepository({
   dataDirectory,
+  gitToken = "",
   url,
   branch,
   runGitCommand = runGit,
@@ -110,7 +118,7 @@ async function inspectRepository({
         temporaryPath,
       ],
       parent,
-      { timeoutMs: 300_000 },
+      { ...(gitToken ? { gitToken } : {}), timeoutMs: 300_000 },
     );
     const [commit, tree] = await Promise.all([
       revision("HEAD", temporaryPath, runGitCommand),
@@ -167,7 +175,7 @@ async function syncProject({ dataDirectory, project, runGitCommand }) {
   const workingDirectory = join(
     resolve(dataDirectory),
     "scopes",
-    scopeId(project.service, project.env),
+    scopeId(project.service, project.env, project),
   );
   const definitions = [
     {
@@ -283,9 +291,8 @@ async function syncRepository(definition, runGitCommand) {
   }
   if (previousCommit !== remoteCommit) {
     await runGitCommand(
-      ["pull", "--ff-only", "origin", definition.branch],
+      ["merge", "--ff-only", remoteRef],
       definition.path,
-      { timeoutMs: 120_000 },
     );
   }
 
@@ -468,6 +475,7 @@ async function isAncestor(ancestor, descendant, repositoryPath, runGitCommand) {
 }
 
 async function runGit(args, cwd, {
+  gitToken = "",
   timeoutMs = 120_000,
   signal,
   maxBufferBytes = 1024 * 1024,
@@ -476,7 +484,7 @@ async function runGit(args, cwd, {
     const { stdout } = await execFileAsync("git", args, {
       cwd,
       encoding: "utf8",
-      env: gitEnvironment(),
+      env: gitEnvironment(process.env, gitToken),
       maxBuffer: maxBufferBytes,
       signal,
       timeout: timeoutMs,
@@ -489,7 +497,7 @@ async function runGit(args, cwd, {
   }
 }
 
-function gitEnvironment(env = process.env) {
+function gitEnvironment(env = process.env, gitToken = "") {
   const allowed = [
     "PATH",
     "HOME",
@@ -506,13 +514,27 @@ function gitEnvironment(env = process.env) {
     "TZ",
     "SystemRoot",
   ];
-  return {
+  const result = {
     ...Object.fromEntries(
       allowed.flatMap((name) => env[name] ? [[name, env[name]]] : []),
     ),
     GIT_TERMINAL_PROMPT: "0",
     LC_ALL: "C",
   };
+  if (!gitToken) return result;
+  return {
+    ...result,
+    GIT_ASKPASS,
+    GIT_ASKPASS_REQUIRE: "force",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "credential.helper",
+    GIT_CONFIG_VALUE_0: "",
+    POLICY_BOT_GIT_TOKEN: gitToken,
+  };
+}
+
+function gitNetworkCommand(args) {
+  return args[0] === "clone" || args[0] === "fetch";
 }
 
 function normalizeProjects(value) {
@@ -622,6 +644,12 @@ function normalizeRepository(value, label, fixedName = null) {
   };
 }
 
+function normalizeCommitId(value, label = "commit") {
+  const commit = String(value || "").trim().toLowerCase();
+  if (!COMMIT.test(commit)) throw new TypeError(`${label} is invalid`);
+  return commit;
+}
+
 function normalizeScope(value) {
   if (!isObject(value)) throw new ProjectNotFoundError();
   try {
@@ -693,9 +721,18 @@ function remoteUrl(value, label) {
   return url;
 }
 
-function scopeId(service, env) {
+function scopeId(service, env, project = null) {
+  const sourceIdentity = project ? {
+    policy: project.policy && {
+      url: project.policy.url,
+      branch: project.policy.branch,
+    },
+    repositories: (project.repositories || [])
+      .map(({ name, url, branch }) => ({ name, url, branch }))
+      .sort(({ name: left }, { name: right }) => left.localeCompare(right)),
+  } : null;
   return createHash("sha256")
-    .update(JSON.stringify([service, env]))
+    .update(JSON.stringify(project ? [service, env, sourceIdentity] : [service, env]))
     .digest("hex");
 }
 
@@ -725,6 +762,7 @@ export {
   createRepositoryManager,
   inspectRepository,
   loadProjects,
+  normalizeCommitId,
   normalizeRepository,
   scopeId,
 };

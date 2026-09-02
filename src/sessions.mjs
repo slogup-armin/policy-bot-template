@@ -3,9 +3,11 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { normalizeCodexAccountId } from "./accounts.mjs";
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 8;
 const ACCOUNT_STATUSES = new Set(["ready", "draining", "reauth_required", "disabled"]);
 const DELIVERY_STATUSES = new Set(["pending", "delivered", "delivery_failed"]);
+const EXECUTION_STATUSES = new Set(["queued", "processing", "succeeded", "failed", "interrupted"]);
+const SCOPE_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 class SessionStoreError extends Error {
   constructor(message, cause) {
@@ -102,8 +104,8 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
             );
         }
         const result = db.prepare(`INSERT INTO turns (
-            session_key, status, question, created_at
-          ) VALUES (?, 'pending', ?, ?)`)
+            session_key, status, execution_status, question, created_at
+          ) VALUES (?, 'pending', 'queued', ?, ?)`)
           .run(key, turn.question, turn.createdAt);
         const turnId = Number(result.lastInsertRowid);
         if (turn.eventKey) {
@@ -123,13 +125,51 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
     }
   }
 
+  async function markTurnProcessing(turnId) {
+    assertTurnId(turnId);
+    try {
+      const result = (await connection()).prepare(`UPDATE turns
+        SET execution_status = 'processing'
+        WHERE id = ? AND status = 'pending' AND execution_status = 'queued'`).run(turnId);
+      if (result.changes !== 1) throw new TypeError("invalid turn state");
+    } catch (error) {
+      throw storageError("대화 실행 상태를 변경할 수 없습니다.", error);
+    }
+  }
+
+  async function setTurnPrompt(turnId, value) {
+    assertTurnId(turnId);
+    const prompt = requiredText(value, "Codex prompt");
+    try {
+      const result = (await connection()).prepare(`UPDATE turns
+        SET codex_prompt = ?
+        WHERE id = ? AND status = 'pending'
+          AND execution_status IN ('queued', 'processing')`).run(prompt, turnId);
+      if (result.changes !== 1) throw new TypeError("invalid turn state");
+    } catch (error) {
+      throw storageError("Codex 프롬프트를 저장할 수 없습니다.", error);
+    }
+  }
+
+  async function interruptPendingTurns() {
+    try {
+      return (await connection()).prepare(`UPDATE turns SET execution_status = 'interrupted'
+        WHERE status = 'pending' AND execution_status IN ('queued', 'processing')`).run().changes;
+    } catch (error) {
+      throw storageError("중단된 대화 상태를 복구할 수 없습니다.", error);
+    }
+  }
+
   async function finishTurn(turnId, value) {
     assertTurnId(turnId);
     const completedAt = normalizeTimestamp(value?.completedAt);
     const succeeded = value?.session !== undefined;
     const session = succeeded ? normalizeSession(value.session) : null;
     const answer = succeeded ? requiredText(value.answer, "answer") : null;
-    if (!succeeded && value?.answer !== undefined) throw new TypeError("invalid failed turn");
+    const evidence = succeeded ? optionalText(value?.evidence, "evidence") : null;
+    if (!succeeded && (value?.answer !== undefined || value?.evidence !== undefined)) {
+      throw new TypeError("invalid failed turn");
+    }
 
     try {
       const db = await connection();
@@ -139,11 +179,13 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
         if (!turn) throw new TypeError("invalid turn state");
         if (succeeded) upsertSession(db, turn.session_key, session);
         const result = db.prepare(`UPDATE turns SET
-            status = ?, answer = ?, thread_id = ?, basis_json = ?, completed_at = ?
+            status = ?, execution_status = ?, answer = ?, evidence = ?, thread_id = ?, basis_json = ?, completed_at = ?
           WHERE id = ? AND status = 'pending'`)
           .run(
             succeeded ? "succeeded" : "failed",
+            succeeded ? "succeeded" : "failed",
             answer,
+            evidence,
             session?.threadId ?? null,
             session?.basis === null || session === null ? null : JSON.stringify(session.basis),
             completedAt,
@@ -170,6 +212,21 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
       if (result.changes !== 1) throw new TypeError("invalid Teams event state");
     } catch (error) {
       throw storageError("Teams 전달 상태를 저장할 수 없습니다.", error);
+    }
+  }
+
+  async function setTeamsAckActivity(eventKey, activityId, updatedAt) {
+    const normalizedKey = normalizeEventKey(eventKey);
+    const normalizedActivityId = requiredText(activityId, "Teams activity ID", 200);
+    const timestamp = normalizeTimestamp(updatedAt);
+    try {
+      const result = (await connection()).prepare(`UPDATE teams_events
+        SET ack_activity_id = ?, updated_at = ?
+        WHERE event_key = ? AND delivery_status = 'pending'`)
+        .run(normalizedActivityId, timestamp, normalizedKey);
+      if (result.changes !== 1) throw new TypeError("invalid Teams event state");
+    } catch (error) {
+      throw storageError("Teams 시작 메시지를 저장할 수 없습니다.", error);
     }
   }
 
@@ -234,25 +291,52 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
     }
   }
 
-  async function listConversations(options = {}) {
-    const { limit, beforeUpdatedAt, beforeKey } = normalizeConversationPage(options);
+  async function deleteAccount(accountId) {
+    const normalizedId = normalizeCodexAccountId(accountId);
     try {
       const db = await connection();
-      const total = Number(db.prepare("SELECT COUNT(*) AS count FROM conversations").get().count);
+      return transaction(db, () => {
+        const account = db.prepare(`SELECT account_id, status, is_default,
+            created_at, updated_at FROM accounts WHERE account_id = ?`)
+          .get(normalizedId);
+        if (!account) throw new TypeError("Codex account not found");
+        if (account.is_default === 1) throw new TypeError("default account cannot be deleted");
+        const conversations = Number(db.prepare(
+          "SELECT COUNT(*) AS count FROM conversations WHERE account_id = ?",
+        ).get(normalizedId).count);
+        if (conversations > 0) throw new TypeError("account has conversations");
+        db.prepare("DELETE FROM accounts WHERE account_id = ?").run(normalizedId);
+      });
+    } catch (error) {
+      throw storageError("Codex 계정을 삭제할 수 없습니다.", error);
+    }
+  }
+
+  async function listConversations(options = {}) {
+    const { limit, beforeUpdatedAt, beforeKey, service, env } = normalizeConversationPage(options);
+    try {
+      const db = await connection();
+      const total = Number(db.prepare(`SELECT COUNT(*) AS count FROM conversations
+        WHERE (? IS NULL OR service = ?) AND (? IS NULL OR environment = ?)`)
+        .get(service, service, env, env).count);
       const rows = db.prepare(`SELECT c.session_key, c.service, c.environment,
           c.provider_conversation_id, c.account_id, c.created_at, c.updated_at,
           (SELECT COUNT(*) FROM turns t WHERE t.session_key = c.session_key) AS turn_count,
           (SELECT status FROM turns t WHERE t.session_key = c.session_key
             ORDER BY id DESC LIMIT 1) AS latest_status,
+          (SELECT execution_status FROM turns t WHERE t.session_key = c.session_key
+            ORDER BY id DESC LIMIT 1) AS latest_execution_status,
           (SELECT e.delivery_status FROM turns t
             LEFT JOIN teams_events e ON e.turn_id = t.id
             WHERE t.session_key = c.session_key ORDER BY t.id DESC LIMIT 1)
             AS latest_delivery_status
         FROM conversations c
-        WHERE (? IS NULL OR c.updated_at < ?
+        WHERE (? IS NULL OR c.service = ?) AND (? IS NULL OR c.environment = ?)
+          AND (? IS NULL OR c.updated_at < ?
           OR (c.updated_at = ? AND c.session_key < ?))
         ORDER BY c.updated_at DESC, c.session_key DESC LIMIT ?`)
-        .all(beforeUpdatedAt, beforeUpdatedAt, beforeUpdatedAt, beforeKey, limit + 1);
+        .all(service, service, env, env, beforeUpdatedAt, beforeUpdatedAt,
+          beforeUpdatedAt, beforeKey, limit + 1);
       const hasMore = rows.length > limit;
       const items = rows.slice(0, limit).map(conversationFromRow);
       const last = items.at(-1);
@@ -273,6 +357,8 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
           (SELECT COUNT(*) FROM turns t WHERE t.session_key = c.session_key) AS turn_count,
           (SELECT status FROM turns t WHERE t.session_key = c.session_key
             ORDER BY id DESC LIMIT 1) AS latest_status,
+          (SELECT execution_status FROM turns t WHERE t.session_key = c.session_key
+            ORDER BY id DESC LIMIT 1) AS latest_execution_status,
           (SELECT e.delivery_status FROM turns t
             LEFT JOIN teams_events e ON e.turn_id = t.id
             WHERE t.session_key = c.session_key ORDER BY t.id DESC LIMIT 1)
@@ -280,8 +366,8 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
         FROM conversations c WHERE c.session_key = ?`).get(key);
       if (!row) return null;
       const conversation = conversationFromRow(row);
-      const rows = db.prepare(`SELECT t.id, t.status, t.question, t.answer, t.thread_id,
-          t.basis_json, t.created_at, t.completed_at, e.delivery_status
+      const rows = db.prepare(`SELECT t.id, t.status, t.execution_status, t.question, t.codex_prompt,
+          t.answer, t.evidence, t.thread_id, t.basis_json, t.created_at, t.completed_at, e.delivery_status
         FROM turns t LEFT JOIN teams_events e ON e.turn_id = t.id
         WHERE t.session_key = ? AND (? IS NULL OR t.id < ?)
         ORDER BY t.id DESC LIMIT ?`)
@@ -319,11 +405,16 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
     get,
     getConversation,
     initialize,
+    interruptPendingTurns,
     listAccounts,
     listConversations,
+    markTurnProcessing,
+    setTurnPrompt,
+    deleteAccount,
     registerAccount,
     setAccountStatus,
     setDefaultAccount,
+    setTeamsAckActivity,
     startTurn,
   };
 }
@@ -363,16 +454,65 @@ async function openDatabase(filePath, defaultAccountId) {
 }
 
 function initializeSchema(database, defaultAccountId) {
-  const version = database.prepare("PRAGMA user_version").get().user_version;
+  let version = database.prepare("PRAGMA user_version").get().user_version;
   if (version === SCHEMA_VERSION) return;
   if (version === 3) {
     if (database.prepare("PRAGMA quick_check").get().quick_check !== "ok"
       || database.prepare("PRAGMA foreign_key_check").get()) {
       throw new TypeError("invalid session database");
     }
-    validateRows(database, { includeTeamsEvents: false });
+    validateRows(database, {
+      includeTeamsEvents: false,
+      includeExecutionStatus: false,
+      includeCodexPrompt: false,
+      includeEvidence: false,
+    });
     transaction(database, () => {
       createTeamsEventsSchema(database);
+      database.exec("PRAGMA user_version = 4");
+    });
+    version = 4;
+  }
+  if (version === 4) {
+    transaction(database, () => {
+      const hasExecutionStatus = database.prepare("PRAGMA table_info(turns)").all()
+        .some(({ name }) => name === "execution_status");
+      if (!hasExecutionStatus) {
+        database.exec(`ALTER TABLE turns ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'processing'
+          CHECK(execution_status IN ('queued', 'processing', 'succeeded', 'failed', 'interrupted'))`);
+      }
+      database.exec(`UPDATE turns SET execution_status = CASE
+        WHEN status = 'pending' THEN 'interrupted' ELSE status END`);
+      database.exec("PRAGMA user_version = 5");
+    });
+    version = 5;
+  }
+  if (version === 5) {
+    transaction(database, () => {
+      const hasCodexPrompt = database.prepare("PRAGMA table_info(turns)").all()
+        .some(({ name }) => name === "codex_prompt");
+      if (!hasCodexPrompt) database.exec("ALTER TABLE turns ADD COLUMN codex_prompt TEXT");
+      const hasEvidence = database.prepare("PRAGMA table_info(turns)").all()
+        .some(({ name }) => name === "evidence");
+      if (!hasEvidence) database.exec("ALTER TABLE turns ADD COLUMN evidence TEXT");
+      addTeamsAckActivityColumn(database);
+      database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    });
+    return;
+  }
+  if (version === 6) {
+    transaction(database, () => {
+      const hasEvidence = database.prepare("PRAGMA table_info(turns)").all()
+        .some(({ name }) => name === "evidence");
+      if (!hasEvidence) database.exec("ALTER TABLE turns ADD COLUMN evidence TEXT");
+      addTeamsAckActivityColumn(database);
+      database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    });
+    return;
+  }
+  if (version === 7) {
+    transaction(database, () => {
+      addTeamsAckActivityColumn(database);
       database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     });
     return;
@@ -417,16 +557,23 @@ function initializeSchema(database, defaultAccountId) {
       id INTEGER PRIMARY KEY,
       session_key TEXT NOT NULL REFERENCES conversations(session_key) ON DELETE CASCADE,
       status TEXT NOT NULL CHECK(status IN ('pending', 'succeeded', 'failed')),
+      execution_status TEXT NOT NULL CHECK(execution_status IN
+        ('queued', 'processing', 'succeeded', 'failed', 'interrupted')),
       question TEXT NOT NULL CHECK(length(question) > 0),
+      codex_prompt TEXT,
       answer TEXT,
+      evidence TEXT,
       thread_id TEXT CHECK(thread_id IS NULL OR length(thread_id) BETWEEN 1 AND 200),
       basis_json TEXT CHECK(basis_json IS NULL OR json_valid(basis_json)),
       created_at TEXT NOT NULL CHECK(length(created_at) > 0),
       completed_at TEXT,
       CHECK(
-        (status = 'pending' AND answer IS NULL AND thread_id IS NULL AND basis_json IS NULL AND completed_at IS NULL)
-        OR (status = 'succeeded' AND length(answer) > 0 AND thread_id IS NOT NULL AND completed_at IS NOT NULL)
-        OR (status = 'failed' AND answer IS NULL AND thread_id IS NULL AND basis_json IS NULL AND completed_at IS NOT NULL)
+        (status = 'pending' AND execution_status IN ('queued', 'processing', 'interrupted')
+          AND answer IS NULL AND evidence IS NULL AND thread_id IS NULL AND basis_json IS NULL AND completed_at IS NULL)
+        OR (status = 'succeeded' AND execution_status = 'succeeded'
+          AND length(answer) > 0 AND thread_id IS NOT NULL AND completed_at IS NOT NULL)
+        OR (status = 'failed' AND execution_status = 'failed'
+          AND answer IS NULL AND evidence IS NULL AND thread_id IS NULL AND basis_json IS NULL AND completed_at IS NOT NULL)
       )
     ) STRICT;
     CREATE INDEX turns_session_id ON turns(session_key, id);`);
@@ -444,6 +591,7 @@ function createTeamsEventsSchema(database) {
     event_key TEXT PRIMARY KEY
       CHECK(length(event_key) = 64 AND event_key NOT GLOB '*[^0-9a-f]*'),
     turn_id INTEGER NOT NULL UNIQUE REFERENCES turns(id) ON DELETE CASCADE,
+    ack_activity_id TEXT,
     delivery_status TEXT NOT NULL
       CHECK(delivery_status IN ('pending', 'delivered', 'delivery_failed')),
     created_at TEXT NOT NULL CHECK(length(created_at) > 0),
@@ -451,7 +599,18 @@ function createTeamsEventsSchema(database) {
   ) STRICT;`);
 }
 
-function validateRows(database, { includeTeamsEvents = true } = {}) {
+function addTeamsAckActivityColumn(database) {
+  const hasActivityId = database.prepare("PRAGMA table_info(teams_events)").all()
+    .some(({ name }) => name === "ack_activity_id");
+  if (!hasActivityId) database.exec("ALTER TABLE teams_events ADD COLUMN ack_activity_id TEXT");
+}
+
+function validateRows(database, {
+  includeTeamsEvents = true,
+  includeExecutionStatus = true,
+  includeCodexPrompt = true,
+  includeEvidence = true,
+} = {}) {
   const accounts = database.prepare(`SELECT account_id, status, is_default, created_at, updated_at
     FROM accounts ORDER BY account_id`).all().map(accountFromRow);
   if (accounts.filter(({ isDefault }) => isDefault).length !== 1) {
@@ -471,13 +630,19 @@ function validateRows(database, { includeTeamsEvents = true } = {}) {
       FROM sessions`).all()) {
     sessionFromRow(row);
   }
-  for (const row of database.prepare(`SELECT id, status, question, answer, thread_id,
+  const executionColumn = includeExecutionStatus ? "execution_status, " : "";
+  const promptColumn = includeCodexPrompt ? "codex_prompt, " : "";
+  const evidenceColumn = includeEvidence ? "evidence, " : "";
+  for (const row of database.prepare(`SELECT id, status, ${executionColumn}question, ${promptColumn}answer, ${evidenceColumn}thread_id,
       basis_json, created_at, completed_at FROM turns`).all()) {
-    turnFromRow(row);
+    turnFromRow({
+      ...row,
+      execution_status: row.execution_status || (row.status === "pending" ? "processing" : row.status),
+    });
   }
   if (includeTeamsEvents) {
     for (const row of database.prepare(`SELECT event_key, turn_id, delivery_status,
-        created_at, updated_at FROM teams_events`).all()) {
+        ack_activity_id, created_at, updated_at FROM teams_events`).all()) {
       teamsEventFromRow(row);
     }
   }
@@ -521,8 +686,11 @@ function conversationFromRow(row) {
   const latestDeliveryStatus = row.latest_delivery_status === null
     ? null
     : normalizeDeliveryStatus(row.latest_delivery_status);
+  const latestStatus = row.latest_status === "pending"
+    ? normalizeExecutionStatus(row.latest_execution_status)
+    : row.latest_status;
   if (!Number.isSafeInteger(turnCount) || turnCount < 0
-    || (row.latest_status !== null && !["pending", "succeeded", "failed"].includes(row.latest_status))) {
+    || (latestStatus !== null && !EXECUTION_STATUSES.has(latestStatus))) {
     throw new TypeError("invalid conversation summary");
   }
   return {
@@ -531,7 +699,7 @@ function conversationFromRow(row) {
     env: requiredText(row.environment, "env", 64),
     conversationId: requiredText(row.provider_conversation_id, "conversationId"),
     accountId: normalizeCodexAccountId(row.account_id),
-    latestStatus: row.latest_status,
+    latestStatus,
     latestDeliveryStatus,
     turnCount,
     createdAt: normalizeTimestamp(row.created_at),
@@ -569,8 +737,15 @@ function turnFromRow(row) {
   if (!["pending", "succeeded", "failed"].includes(row.status)) {
     throw new TypeError("invalid turn status");
   }
+  const executionStatus = normalizeExecutionStatus(row.execution_status);
   const question = requiredText(row.question, "question");
+  const codexPrompt = row.codex_prompt === undefined || row.codex_prompt === null
+    ? null
+    : requiredText(row.codex_prompt, "Codex prompt");
   const answer = row.answer === null ? null : requiredText(row.answer, "answer");
+  const evidence = row.evidence === undefined || row.evidence === null
+    ? null
+    : requiredText(row.evidence, "evidence");
   const threadId = row.thread_id === null ? null : normalizeThreadId(row.thread_id);
   const basis = row.basis_json === null ? null : normalizeBasis(JSON.parse(row.basis_json));
   const createdAt = normalizeTimestamp(row.created_at);
@@ -579,17 +754,23 @@ function turnFromRow(row) {
     ? row.delivery_status === null ? null : normalizeDeliveryStatus(row.delivery_status)
     : undefined;
   if ((row.status === "pending"
-      && (answer !== null || threadId !== null || basis !== null || completedAt !== null))
-    || (row.status === "succeeded" && (answer === null || threadId === null || completedAt === null))
+      && (!["queued", "processing", "interrupted"].includes(executionStatus)
+        || answer !== null || evidence !== null || threadId !== null || basis !== null || completedAt !== null))
+    || (row.status === "succeeded"
+      && (executionStatus !== "succeeded" || answer === null || threadId === null || completedAt === null))
     || (row.status === "failed"
-      && (answer !== null || threadId !== null || basis !== null || completedAt === null))) {
+      && (executionStatus !== "failed"
+        || answer !== null || evidence !== null || threadId !== null || basis !== null || completedAt === null))) {
     throw new TypeError("invalid turn record");
   }
   return {
     id: row.id,
-    status: row.status,
+    status: executionStatus,
+    executionStatus,
     question,
+    codexPrompt,
     answer,
+    evidence,
     threadId,
     basis,
     createdAt,
@@ -600,20 +781,37 @@ function turnFromRow(row) {
 
 function conversationTurnFromRow(row) {
   const turn = turnFromRow(row);
+  const split = turn.answer === null
+    ? { answer: null, evidence: null }
+    : splitAnswerEvidence(turn.answer);
   return {
     id: turn.id,
     status: turn.status,
     question: turn.question,
-    answer: turn.answer,
+    codexPrompt: turn.codexPrompt,
+    answer: split.answer,
+    evidence: turn.evidence || split.evidence,
     deliveryStatus: turn.deliveryStatus,
     createdAt: turn.createdAt,
     completedAt: turn.completedAt,
   };
 }
 
+function splitAnswerEvidence(value) {
+  const full = String(value || "").trim();
+  const marker = /(?:^|\n)[ \t]*(?:[-*][ \t]*)?(?:\*\*)?근거(?:\*\*)?[ \t]*:[ \t]*(?:\*\*)?/u.exec(full);
+  if (!marker) return { answer: full, evidence: null };
+  const answer = full.slice(0, marker.index).trim();
+  const evidence = full.slice(marker.index + marker[0].length).trim();
+  return answer && evidence ? { answer, evidence } : { answer: full, evidence: null };
+}
+
 function teamsEventFromRow(row) {
   normalizeEventKey(row.event_key);
   assertTurnId(row.turn_id);
+  if (row.ack_activity_id !== undefined && row.ack_activity_id !== null) {
+    requiredText(row.ack_activity_id, "Teams activity ID", 200);
+  }
   normalizeDeliveryStatus(row.delivery_status);
   normalizeTimestamp(row.created_at);
   normalizeTimestamp(row.updated_at);
@@ -633,21 +831,56 @@ function normalizeDeliveryStatus(value, allowPending = true) {
   return status;
 }
 
+function normalizeExecutionStatus(value) {
+  const status = String(value || "");
+  if (!EXECUTION_STATUSES.has(status)) throw new TypeError("invalid execution status");
+  return status;
+}
+
 function normalizeEventKey(value) {
   const key = String(value || "");
   if (!/^[a-f0-9]{64}$/.test(key)) throw new TypeError("invalid Teams event key");
   return key;
 }
 
-function normalizeConversationPage({ limit = 50, beforeUpdatedAt = null, beforeKey = null } = {}) {
+function normalizeConversationPage({
+  limit = 50,
+  beforeUpdatedAt = null,
+  beforeKey = null,
+  service = null,
+  env = null,
+} = {}) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100
     || (beforeUpdatedAt === null) !== (beforeKey === null)) {
     throw new TypeError("invalid pagination");
   }
-  if (beforeUpdatedAt === null) return { limit, beforeUpdatedAt: null, beforeKey: null };
+  const normalizedService = optionalScopeId(service);
+  const normalizedEnv = optionalScopeId(env);
+  if (beforeUpdatedAt === null) {
+    return {
+      limit,
+      beforeUpdatedAt: null,
+      beforeKey: null,
+      service: normalizedService,
+      env: normalizedEnv,
+    };
+  }
   const normalizedKey = String(beforeKey || "");
   assertSessionKey(normalizedKey);
-  return { limit, beforeUpdatedAt: normalizeTimestamp(beforeUpdatedAt), beforeKey: normalizedKey };
+  return {
+    limit,
+    beforeUpdatedAt: normalizeTimestamp(beforeUpdatedAt),
+    beforeKey: normalizedKey,
+    service: normalizedService,
+    env: normalizedEnv,
+  };
+}
+
+function optionalScopeId(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const normalized = String(value);
+  if (!SCOPE_ID.test(normalized)) throw new TypeError("invalid scope filter");
+  return normalized;
 }
 
 function normalizeTurnPage({ limit = 50, beforeTurnId = null } = {}) {
@@ -724,6 +957,11 @@ function requiredText(value, name, maxLength = Infinity) {
   const text = value.trim();
   if (!text || text.length > maxLength || text.includes("\0")) throw new TypeError(`invalid ${name}`);
   return text;
+}
+
+function optionalText(value, name, maxLength = Infinity) {
+  if (value === undefined || value === null || value === "") return null;
+  return requiredText(value, name, maxLength);
 }
 
 function normalizeTimestamp(value) {

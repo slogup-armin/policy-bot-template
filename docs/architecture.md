@@ -31,9 +31,9 @@ flowchart LR
   A --> T
 ```
 
-- Teams webhook: 활성 프로젝트마다 `@microsoft/teams.apps` App과 `/api/messages/<project-name>` endpoint가 있다. App들은 회사 공통 ngrok tunnel과 HTTP adapter 하나를 공유한다. 각 앱은 tenant·allowlist·대화 유형을 추가 검증하고 typing을 먼저 반환한 뒤 답변을 proactive message로 보낸다.
-- 질문 처리기: `service/env`, 동시 실행, Git 기준과 thread 생명주기를 결정한다.
-- Git 동기화: 앱 전용 clone을 `fetch`와 `pull --ff-only`로 최신화한다.
+- Teams webhook: 활성 프로젝트마다 `@microsoft/teams.apps` App과 `/api/messages/<project-name>` endpoint가 있다. App들은 회사 공통 ngrok tunnel과 HTTP adapter 하나를 공유한다. 각 앱은 tenant·대화 유형을 추가 검증하고 작업 시작 메시지를 먼저 보낸 뒤 완료 시 같은 메시지를 수정한다.
+- 질문 처리기: 프로젝트별 batch(동시 5개·대기 50개), `service/env`, Git 기준과 thread 생명주기를 결정한다.
+- Git 동기화: 앱 전용 clone을 `fetch`와 원격 추적 ref의 `merge --ff-only`로 최신화한다. 공통 Git 토큰은 원격 명령에만 askpass로 전달한다.
 - 세션 저장소: Codex 계정, Teams 대화·event claim·전달 상태, Codex thread, 조회 기준 commit을 연결한다.
 - Codex SDK: 대화에 고정된 계정 홈으로 세 저장소를 같은 읽기 전용 작업공간에서 탐색한다.
 - 관리자 웹: 별도 포트에서 프로젝트·네트워크 설정, Git 경로 선택, 계정과 대화를 관리한다. 기본은 loopback이며 내부 Host를 명시적으로 추가할 수 있다. bearer token은 선택 사항이다.
@@ -56,22 +56,22 @@ DATA_DIR/
 └── sessions.sqlite
 ```
 
-`settings.json`은 프로젝트 설정과 Teams·ngrok secret을 담고, `sessions.sqlite`는 계정·대화·실행 상태를 담는다. `scope-id`는 정규화한 `service/env`의 해시다. 사용자 입력을 경로에 직접 넣지 않는다. Git credential과 `.env`는 작업공간에 두지 않는다.
+`settings.json`은 프로젝트 설정과 Teams·ngrok secret을 담고, `sessions.sqlite`는 계정·대화·실행 상태를 담는다. `scope-id`는 정규화한 `service/env`와 policy·repository의 URL·branch identity를 포함한 해시다. Git source 설정이 바뀌면 기존 clone과 섞지 않고 새 scope를 자동 사용한다. 사용자 입력을 경로에 직접 넣지 않는다. Git credential과 `.env`는 작업공간에 두지 않는다.
 
 Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신 권한을 가지지만 Codex turn은 전용 permission profile에서 workspace root 읽기만 허용한다. root·임시 디렉터리는 거부하고 network, approval, apps, hooks, memories, multi-agent를 끈다.
 
 ## 질문 흐름
 
-1. Teams SDK가 요청을 인증하고 앱이 tenant, 사용자·팀 allowlist, 메시지 크기를 검증한다.
-2. DM 또는 bot이 명시적으로 mention된 채널·그룹 질문만 받는다.
-3. 같은 `service/env`의 진행 중 turn이 있으면 뒤에 직렬화한다. Git 갱신부터 Codex 응답 완료까지 checkout을 고정한다.
+1. Teams SDK가 요청을 인증하고 앱이 tenant와 메시지 크기를 검증한다.
+2. DM 또는 bot이 명시적으로 mention된 채널·그룹 질문만 받는다. Teams 질문 앞의 `-f`·`-b` 플래그로 turn별 참조 source를 정하고, `--help`와 잘못된 플래그는 Codex 호출 없이 처리한다.
+3. 같은 프로젝트의 유휴 batch가 없으면 Git을 한 번 갱신해 commit을 고정한다. batch에는 최대 5개 turn을 병렬 실행하고 50개까지 대기시킨다. 같은 conversation의 turn은 thread 순서를 위해 직렬화한다.
 4. 프로젝트명·tenant·conversation·activity ID의 SHA-256 event key를 SQLite에 claim한다. 이전 배포의 project 없는 key도 함께 확인한다. 이미 있으면 종료한다. 새 event면 신규 대화를 프로젝트에 지정된 `ready` 계정에 고정하고 질문·`pending` 전달 상태를 같은 transaction에서 저장한다. 기존 대화는 저장된 계정과 프로젝트 지정 계정이 같을 때만 계속한다. 실패하면 Git과 Codex를 실행하지 않는다.
-5. 모든 clone을 갱신한다. 하나라도 실패하거나 fast-forward가 아니면 질문을 실행하지 않는다.
+5. batch 동기화에서 모든 clone이 갱신되어야 한다. 하나라도 실패하거나 fast-forward가 아니면 해당 batch 질문을 실행하지 않는다.
 6. 각 저장소의 `HEAD`와 정규화한 읽기 가이드 context hash로 basis를 만든다. 선택한 경로가 clone 안에 실제로 존재하고 symlink가 아닌지도 확인한다.
 7. 고정 계정의 `CODEX_HOME`에서 저장된 commit·context basis가 같으면 `resumeThread(threadId)`, 다르면 새 thread를 사용한다.
-8. Codex가 정책과 코드를 읽고 답변과 근거를 작성한다.
-9. 성공하면 답변·thread ID·basis와 현재 세션을 한 transaction으로 저장한다. 최종 실패면 오류 원문 없이 `failed`로 저장한다.
-10. Teams proactive message로 답변을 보내고 `delivered` 또는 `delivery_failed`를 저장한다. 전송 성공 후 상태 저장 전 중단되면 `pending`이 남으며 자동 재전송하지 않는다.
+8. Codex가 해당 turn의 참조 범위에 있는 정책과 코드를 읽고 답변과 근거를 작성한다. Teams 대화의 기존 Codex thread는 범위가 바뀌어도 재개하고, 매 turn 전체 prompt에 범위를 다시 명시한다.
+9. 성공하면 답변·근거·thread ID·basis와 현재 세션을 한 transaction으로 저장한다. 최종 실패면 오류 원문 없이 `failed`로 저장한다.
+10. 작업 시작 메시지의 activity ID를 `teams_events`에 저장한다. Codex 완료 후 같은 Teams 메시지를 수정하고 `delivered` 또는 `delivery_failed`를 저장한다. 수정 실패 시 최종 답변을 새 메시지로 fallback한다. 전송 성공 후 상태 저장 전 중단되면 `pending`이 남으며 자동 재전송하지 않는다.
 
 ## 세션 상태
 
@@ -83,15 +83,15 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 | 저장 있음 | basis 동일 | 기존 thread 재개 |
 | 저장 있음 | basis 변경 | 새 thread 시작 후 교체 |
 | turn 실행 중 | 같은 대화 질문 | 앞 turn 종료까지 대기 |
-| turn 실행 중 | 같은 scope의 다른 대화 | basis와 checkout 보호를 위해 앞 turn 종료까지 대기 |
+| turn 실행 중 | 같은 scope의 다른 대화 | 같은 batch의 고정 commit을 읽으며 병렬 실행 |
 | 기본 계정 변경 | 기존 대화 | 저장된 계정과 thread 유지 |
 | 프로젝트 계정 변경 | 기존 대화 | 자동 이전하지 않고 실패, 새 Teams 대화 필요 |
 | 고정 계정 인증 불가 | 기존 대화 | 다른 계정으로 넘기지 않고 turn 실패 저장 |
 | 저장 손상 | 모든 질문 | 자동 삭제하지 않고 운영 오류 반환 |
 
-Bot의 SQLite schema v4에는 계정 ID·상태·기본값, 대화의 `service/env/conversationId`와 고정 계정, 질문·답변, 실행 상태, 당시 thread ID·basis, 현재 세션 매핑, Teams event claim·전달 상태를 둔다. 인증정보와 Teams 원본 event 식별자 묶음은 저장하지 않는다. v3는 `teams_events`만 추가해 v4로 이관하고 v1·v2는 거부한다. Codex SDK도 thread 재개를 위해 질문·답변 기록을 계정별 `CODEX_HOME`에 별도로 보존한다.
+Bot의 SQLite schema v8에는 계정 ID·상태·기본값, 대화의 `service/env/conversationId`와 고정 계정, Teams 질문·실제 Codex 프롬프트·답변·근거, `queued/processing/succeeded/failed/interrupted` 실행 상태, 당시 thread ID·basis, 현재 세션 매핑, Teams event claim·작업 시작 메시지 activity ID·전달 상태를 둔다. 인증정보와 Teams 원본 event 식별자 묶음은 저장하지 않는다. v3·v4는 실행 상태와 `teams_events`를 v5로 이관한 뒤 v6에서 `codex_prompt`, v7에서 `evidence`, v8에서 시작 메시지 activity ID를 추가하고, v1·v2는 거부한다. Codex SDK도 thread 재개를 위해 질문·답변 기록을 계정별 `CODEX_HOME`에 별도로 보존한다.
 
-관리자 웹은 프로젝트 CRUD와 전용 Codex 계정 선택, Teams·ngrok 설정, Git tracked 경로 선택, 계정 추가, `ready/draining`, 기본 계정, 대화 목록·원문과 `pending/delivered/delivery_failed` 전달 상태 조회를 제공한다. 기존 ID 재로그인과 계정 삭제는 다음 범위다. 프로젝트 계약은 [프로젝트별 관리자 설정](project-settings.md), 계정 전환은 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
+관리자 웹은 프로젝트 CRUD와 전용 Codex 계정 선택, Teams·ngrok 설정, Git tracked 경로 선택, 계정 추가, `ready/draining`, 기본 계정, 대화 목록·원문과 `pending/delivered/delivery_failed` 전달 상태 조회를 제공한다. 대화는 운영실 요약과 `/admin/conversations` 전용 화면에서 프로젝트별로 필터링할 수 있다. 기존 ID 재로그인과 계정 삭제는 다음 범위다. 프로젝트 계약은 [프로젝트별 관리자 설정](project-settings.md), 계정 전환은 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
 
 ## 답변 규칙
 
@@ -111,7 +111,7 @@ Codex developer instruction은 다음 계약을 고정한다.
 
 ## 안전 경계
 
-- Teams single-tenant 인증 후 허용 사용자 또는 팀만 접근시킨다.
+- Teams single-tenant 인증 후 같은 tenant의 사용자를 허용한다.
 - Codex sandbox는 workspace read-only, 그 밖의 root·임시 경로 거부, network disabled, approval 불가로 고정한다.
 - Teams listener를 열기 전에 활성 프로젝트에 지정된 계정의 로그인 상태를 확인한다. 각 계정에 network disabled sandbox 설정을 적용하고 workspace 읽기 허용과 workspace 쓰기·계정 홈 읽기 차단을 검사한다.
 - runtime wrapper는 `codex exec --ignore-user-config`를 강제한다. file credential store와 계정별 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`을 사용하며 사용자 config는 읽지 않는다.
@@ -120,8 +120,8 @@ Codex developer instruction은 다음 계약을 고정한다.
 - 관리자 Git 확인은 checkout 없는 임시 shallow clone에서 일반 tracked 파일만 열거하고 symlink·submodule을 제외한 뒤 임시 경로를 삭제한다.
 - 로그에는 질문·답변·사용자 이름을 기록하지 않는다.
 - 내부 REST 테스트 endpoint는 localhost에만 바인딩한다.
-- timeout과 질문 크기를 제한하고 프로세스의 Teams 처리 중 요청은 3건까지만 받는다.
-- 메모리의 10분·1,000건 dedupe는 hot cache로만 쓰고 재시작 경계는 SQLite event claim으로 막는다.
+- timeout과 질문 크기를 제한하고 프로젝트별 5개를 병렬 실행하며 50개까지 대기시킨다.
+- 메모리의 10분·1,000건 dedupe는 hot cache로만 쓰고 재시작 경계는 SQLite event claim으로 막는다. batch 대기 질문도 SQLite에 먼저 저장한다.
 - Bot 전용 `CODEX_HOME` root를 요구하고 개인 Codex 홈을 거부한다. 추가 계정은 root 아래 결정적 하위 경로로 분리한다.
 - 관리자 API는 기본 loopback과 명시한 내부 Host만 받고 mutation 전용 header와 same-origin을 요구한다. bearer token은 선택 사항이며, 설정하면 32바이트 이상이어야 한다. token이 없으면 허용 Host의 모든 사용자가 전체 관리자 권한을 가진다.
 
@@ -134,7 +134,7 @@ read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 �
 - Codex timeout·rate limit: thread를 교체하지 않고 재시도 가능한 오류를 반환한다.
 - 고정 계정 인증 실패: 다른 계정으로 자동 교체하지 않고 실패를 저장한다.
 - 빈 답변: 실패 처리하고 세션 상태를 갱신하지 않는다.
-- 서버 재시작: 저장된 thread ID와 basis로 재개한다. 재개 실패 시 한 번 새 thread로 대체한다.
+- 서버 재시작: 저장된 thread ID와 basis로 재개한다. 재개 실패 시 한 번 새 thread로 대체한다. 이전 `queued/processing` turn은 `interrupted`로 남기고 자동 재실행하지 않는다.
 - commit 변경: 대화 문맥보다 최신 근거를 우선해 새 thread를 만든다.
 - Teams 전송 상태 저장 실패: 성공한 메시지를 자동 재전송하지 않고 `pending`을 관리자에게 노출한다. Teams API가 exact-once를 보장하지 않으므로 중복 가능성을 자동 판단하지 않는다.
 - 종료 신호: health를 503으로 바꾸고 새 질문을 거부한 뒤 진행 중 Git·Codex 작업을 abort하고 listener와 백그라운드 작업을 닫는다.
@@ -142,7 +142,7 @@ read-only는 정보 공개 권한을 대신하지 않는다. 사용자가 볼 �
 ## 배포 차단 사항
 
 - Docker/Linux에서 bubblewrap와 user namespace가 현재 Compose 보안 옵션으로 동작하는지 확인하지 못했다. image build도 완료하지 못했으므로 배포하지 않는다.
-- private Git credential과 전용 Codex 로그인 자동 bootstrap이 없다.
+- 전용 Codex 로그인 자동 bootstrap이 없다.
 - 실제 private 저장소·Codex·Teams 요청 서명·응답 전체 E2E를 실행하지 않았다.
 
 ## 미확정 사항

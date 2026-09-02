@@ -199,7 +199,11 @@ test("운영 준비 상태는 Bot·Codex·Git·ngrok을 안전하게 요약한�
   const readiness = operationalReadiness({
     settings: {
       restartRequired: false,
-      network: { ngrokDomain: "company.ngrok.app", ngrokAuthtokenConfigured: true },
+      network: {
+        gitTokenConfigured: true,
+        ngrokDomain: "company.ngrok.app",
+        ngrokAuthtokenConfigured: true,
+      },
       projects: [project],
     },
     accounts: [{ id: "account-b", status: "ready" }],
@@ -229,6 +233,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
     createdAt: "2026-07-31T00:00:00.000Z",
     eventKey: "e".repeat(64),
   });
+  await sessions.setTurnPrompt(turnId, "자료 기준 commit:\n질문:\n정책은?");
   await sessions.finishTurn(turnId, { completedAt: "2026-07-31T00:00:01.000Z" });
   await sessions.finishTeamsEvent(
     "e".repeat(64),
@@ -293,15 +298,38 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.match(page.body, /이 봇이 사용할 계정/);
   assert.match(page.body, /project-endpoint-preview/);
   assert.doesNotMatch(page.body, /id="project-id"/);
-  assert.match(page.body, /모든 프로젝트가 이 ngrok 하나를 공유/);
+  assert.match(page.body, /모든 프로젝트가 Git 인증과 ngrok 하나를 공유/);
   assert.match(page.body, /source-picker-dialog/);
   assert.match(page.body, /읽을 파일·폴더 선택/);
+  assert.match(page.body, /source-path-notes/);
+  assert.match(page.body, /reading-prompt-preview/);
+  assert.match(page.body, /AI 전달 프롬프트 미리보기/);
+  assert.match(page.body, /id="git-token"/);
+  assert.match(page.body, /Classic PAT는 쓰기 권한도 포함/);
+  assert(page.body.indexOf('aria-label="공통 설정"') < page.body.indexOf('aria-labelledby="settings-title"'));
   assert.match(page.headers["content-security-policy"], /frame-ancestors 'none'/);
   const adminScript = await adminRequest(handler, { url: "/admin/admin.js" });
   assert.equal(adminScript.status, 200);
   assert.match(adminScript.body, /\/api\/admin\/sources\/inspect/);
   assert.match(adminScript.body, /\/api\/admin\/readiness/);
   assert.match(adminScript.body, /Git 확인/);
+  assert.match(adminScript.body, /path-tree-node/);
+  assert.match(adminScript.body, /관리자 탐색 인덱스/);
+  assert.match(adminScript.body, /참조 조건/);
+  assert.match(adminScript.body, /내용 설명/);
+  assert.match(adminScript.body, /연결 삭제/);
+  const conversationPage = await adminRequest(handler, { url: "/admin/conversations" });
+  assert.equal(conversationPage.status, 200);
+  assert.match(conversationPage.body, /대화 목록/);
+  assert.match(conversationPage.body, /project-filter/);
+  assert.match(conversationPage.body, /<dialog id="conversation-dialog"/);
+  const conversationScript = await adminRequest(handler, { url: "/admin/conversations.js" });
+  assert.equal(conversationScript.status, 200);
+  assert.match(conversationScript.body, /api\/admin\/conversations/);
+  assert.match(conversationScript.body, /Teams 질문/);
+  assert.match(conversationScript.body, /Codex 프롬프트/);
+  assert.match(conversationScript.body, /최종 답변/);
+  assert.match(conversationScript.body, /근거/);
 
   const accounts = await adminRequest(handler, { url: "/api/admin/accounts", token });
   assert.equal(accounts.status, 200);
@@ -313,12 +341,14 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
     url: "/api/admin/network",
     token,
     body: JSON.stringify({
+      gitToken: "git-secret-value",
       ngrokDomain: "company.ngrok.app",
       ngrokAuthtoken: "ngrok-secret-value",
     }),
   });
   assert.equal(network.status, 200);
   assert.equal(network.body.includes("ngrok-secret-value"), false);
+  assert.equal(network.body.includes("git-secret-value"), false);
   const project = await adminRequest(handler, {
     method: "POST",
     url: "/api/admin/projects",
@@ -416,12 +446,23 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   const conversation = JSON.parse(conversations.body).data.items[0];
   assert.equal(conversation.conversationId, "teams-conversation");
   assert.equal(conversation.latestDeliveryStatus, "delivery_failed");
+  const filteredConversations = await adminRequest(handler, {
+    url: "/api/admin/conversations?limit=10&service=orders&env=dev",
+    token,
+  });
+  assert.equal(JSON.parse(filteredConversations.body).data.total, 1);
+  const rejectedFilter = await adminRequest(handler, {
+    url: "/api/admin/conversations?service=../orders",
+    token,
+  });
+  assert.equal(rejectedFilter.status, 400);
   const detail = await adminRequest(handler, {
     url: `/api/admin/conversations/${key}?limit=10`,
     token,
   });
   const detailData = JSON.parse(detail.body).data;
   assert.equal(detailData.turns.items[0].question, "정책은?");
+  assert.equal(detailData.turns.items[0].codexPrompt, "자료 기준 commit:\n질문:\n정책은?");
   assert.equal(detailData.turns.items[0].deliveryStatus, "delivery_failed");
   assert.equal(Object.hasOwn(detailData.turns.items[0], "threadId"), false);
 
@@ -479,6 +520,46 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
     body: JSON.stringify({ ngrokDomain: "internal.ngrok.app", ngrokAuthtoken: "" }),
   });
   assert.equal(internalMutation.status, 200);
+});
+
+test("Codex 계정은 참조가 없을 때만 관리자에서 삭제한다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  await sessions.initialize();
+  await sessions.registerAccount("removable");
+  await sessions.setAccountStatus("removable", "ready");
+  const settings = createSettingsStore({ filePath: join(root, "settings.json") });
+  await settings.initialize();
+  const handler = createAdminRequestHandler({
+    sessions,
+    settings,
+    inspectSource: async () => ({ commit: "a".repeat(40), entries: [], truncated: false }),
+    token: "",
+    verifyAccount: async () => {},
+    logins: { cancel() {}, get() { return null; }, async start() {} },
+  });
+
+  const deleted = await adminRequest(handler, {
+    method: "DELETE",
+    url: "/api/admin/accounts/removable",
+  });
+  assert.equal(deleted.status, 200);
+  assert.equal((await sessions.listAccounts()).some(({ id }) => id === "removable"), false);
+
+  const defaultDelete = await adminRequest(handler, {
+    method: "DELETE",
+    url: "/api/admin/accounts/default",
+  });
+  assert.equal(defaultDelete.status, 409);
+
+  await sessions.registerAccount("project-bound");
+  await settings.createProject({ ...adminProject(), id: "bound", name: "bound", enabled: false,
+    codexAccountId: "project-bound" });
+  const projectDelete = await adminRequest(handler, {
+    method: "DELETE",
+    url: "/api/admin/accounts/project-bound",
+  });
+  assert.equal(projectDelete.status, 409);
 });
 
 function adminProject() {

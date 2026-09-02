@@ -8,7 +8,7 @@
 
 ## 1. 기능 요약
 
-Teams 대화마다 Codex 계정과 thread를 고정하고 질문·답변·실행 결과를 재시작 후에도 조회 가능하게 보존한다. 관리자는 별도 웹 화면에서 계정 상태와 대화 기록을 조회한다.
+Teams 대화마다 Codex 계정과 thread를 고정하고 질문·실제 Codex 프롬프트·답변·실행 결과를 재시작 후에도 조회 가능하게 보존한다. 관리자는 별도 웹 화면에서 계정 상태와 대화 기록을 조회한다.
 
 다음 개발을 나눈다.
 
@@ -32,7 +32,7 @@ Teams 대화마다 Codex 계정과 thread를 고정하고 질문·답변·실행
 
 | 사용자 | 허용 범위 | 분기 기준 |
 | --- | --- | --- |
-| Teams 사용자 | 허용된 대화에서 질문하고 답변 수신 | 기존 tenant·사용자·팀 allowlist 통과 |
+| Teams 사용자 | 같은 tenant의 DM 또는 멘션된 대화에서 질문하고 답변 수신 | Teams 인증과 tenant 통과 |
 | 관리자 | 프로젝트·계정 관리, 대화 기록 조회 | 허용된 내부 Host, 설정 시 bearer token 통과 |
 
 Teams 신규 대화는 프로젝트에 지정한 `ready` 계정에 고정한다. localhost REST는 기본 계정을 사용한다. 기존 대화는 저장된 계정과 프로젝트 지정 계정이 같을 때만 이어간다. 자동 부하 분산과 다른 계정으로의 자동 failover는 넣지 않는다.
@@ -83,16 +83,16 @@ Codex 실행 후 Teams 전송 결과는 `delivered` 또는 `delivery_failed`로 
 | 대상 | 전이 |
 | --- | --- |
 | 대화 | `new → assigned → active → archived` |
-| 실행 | `received → queued → running → succeeded 또는 failed` |
+| 실행 | `received → queued → processing → succeeded 또는 failed` (재시작 시 `interrupted`) |
 | Teams 전달 | `pending → delivered 또는 delivery_failed` |
 
 `draining` 계정은 새 대화를 받지 않지만 기존 대화는 처리한다. 인증이 끊긴 기존 계정을 다른 계정으로 자동 교체하지 않는다.
 
-관리자 API는 `ready`와 `draining`만 직접 전환한다. device login 성공만 `reauth_required`를 `ready`로 바꾼다. 실행 전 상태는 `pending` 하나로 저장하고 최종 `succeeded` 또는 `failed`로 바꾼다. 세부 queue·running 상태는 저장하지 않는다. Teams 전달은 별도로 `pending → delivered 또는 delivery_failed`를 저장한다.
+관리자 API는 `ready`와 `draining`만 직접 전환한다. device login 성공만 `reauth_required`를 `ready`로 바꾼다. 실행은 SQLite에 `queued → processing → succeeded/failed`로 저장한다. 프로세스 재시작 시 이전 `queued/processing`은 `interrupted`로 바꾸고 자동 재실행하지 않는다. Teams 전달은 별도로 `pending → delivered 또는 delivery_failed`를 저장한다.
 
 ## 5. 토큰·임시 저장·대화 저장 초안
 
-현재 SQLite schema v4에는 Teams 대화 식별자, 질문·답변, 실행 상태, Codex thread ID, 고정 계정 ID, commit basis와 시각, SHA-256 event key와 전달 상태를 저장한다. tenant·conversation·activity 원본 묶음은 event key로 다시 저장하지 않는다.
+현재 SQLite schema v8에는 Teams 대화 식별자, 질문·실제 Codex 프롬프트·답변·근거, 실행 상태, Codex thread ID, 고정 계정 ID, commit basis와 시각, SHA-256 event key, 작업 시작 메시지 activity ID와 전달 상태를 저장한다. tenant·conversation·activity 원본 묶음은 event key로 다시 저장하지 않는다.
 
 다음 값은 SQLite에 저장하지 않는다.
 
@@ -116,13 +116,13 @@ SQLite 운영 기본값은 다음과 같다.
 - DB 파일과 계정별 `CODEX_HOME`의 별도 백업
 - 네트워크 공유 파일시스템에서 여러 컨테이너가 DB 파일을 공동 사용하지 않음
 
-v3 DB는 기존 row를 검증한 뒤 `teams_events`만 추가하는 transaction으로 v4에 이관한다. 배포 전에 프로세스를 멈추거나 SQLite가 보장하는 방식으로 안전하게 백업한다. v1·v2는 계속 거부한다. v4 DB는 v3 바이너리로 rollback할 수 없으므로 코드 rollback에는 이관 전 백업 복원이 필요하다.
+v3·v4 DB는 기존 row를 검증한 뒤 `teams_events`와 실행 상태를 추가하는 transaction으로 v5에 이관한다. v5 DB는 `codex_prompt` nullable column을 추가하는 transaction으로 v6에 이관하고, v6 DB는 `evidence` nullable column을 추가해 v7에 이관한다. v7 DB는 `teams_events.ack_activity_id` nullable column을 추가해 v8에 이관한다. 배포 전에 프로세스를 멈추거나 SQLite가 보장하는 방식으로 DB·WAL을 안전하게 백업한다. v1·v2는 계속 거부한다. v5·v6·v7·v8 DB는 이전 바이너리로 rollback할 수 없으므로 코드 rollback에는 이관 전 백업 복원이 필요하다.
 
 여러 호스트나 replica가 동시에 쓰거나 고가용성이 필요해지면 PostgreSQL로 이전한다. 가변 provider metadata는 SQLite JSON 문자열 또는 PostgreSQL `JSONB`로 흡수한다.
 
 ## 6. 기존 코드·외부 응답 정합성 체크
 
-- `src/sessions.mjs`는 계정 ID·상태·기본값, 대화별 고정 계정, 질문·답변·실행 상태, 당시 thread ID·basis, 현재 세션 매핑과 Teams event·전달 상태를 저장한다. v3만 v4로 이관하고 `sessions.json`과 SQLite v1·v2 가져오기는 지원하지 않는다.
+- `src/sessions.mjs`는 계정 ID·상태·기본값, 대화별 고정 계정, 질문·실제 Codex 프롬프트·답변·근거·실행 상태, 당시 thread ID·basis, 현재 세션 매핑과 Teams event·시작 메시지 activity ID·전달 상태를 저장한다. v3·v4를 v8으로 순차 이관하고 `sessions.json`과 SQLite v1·v2 가져오기는 지원하지 않는다.
 - `src/codex.mjs`는 계정마다 SDK client를 캐시하고 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`을 분리한다. 전역 환경을 전환하지 않는다.
 - Teams listener는 활성 프로젝트에 지정된 계정의 `codex login status`와 sandbox를 시작 전에 확인한다.
 - `codex-error-analyzer`의 `src/integrations/codex-accounts.mjs`는 계정별 홈 생성과 device login 흐름을 참고할 수 있다. 전역 활성 계정 방식은 대화별 고정에 맞지 않으므로 가져오지 않는다.

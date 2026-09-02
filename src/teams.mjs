@@ -4,7 +4,7 @@ import { access } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startAdminServer } from "./admin.mjs";
-import { loadProjects } from "./repositories.mjs";
+import { loadProjects, normalizeCommitId } from "./repositories.mjs";
 import { MAX_MESSAGE_BYTES, createPolicyBotRuntime, portNumber } from "./server.mjs";
 import {
   createSettingsStore,
@@ -15,7 +15,46 @@ import {
 const BUSY_MESSAGE = "현재 처리 중인 질문이 많습니다. 잠시 후 다시 시도해 주세요.";
 const EMPTY_MESSAGE = "질문을 입력해 주세요.";
 const ERROR_MESSAGE = "응답 생성에 실패했습니다.";
+const START_MESSAGE = "확인했습니다. 답변 준비 중입니다…";
 const LARGE_MESSAGE = "질문이 너무 깁니다.";
+const HELP_MESSAGE = [
+  "**Policy Bot 사용법**",
+  "",
+  "**기본 질문**",
+  "- `@Policy Bot --help`",
+  "  이 도움말을 표시합니다.",
+  "- `@Policy Bot <질문>`",
+  "  정책서를 기준으로 정책과 동작을 설명합니다.",
+  "",
+  "**코드 함께 확인**",
+  "- `@Policy Bot -f <질문>`",
+  "  정책서와 frontend 로직을 함께 확인합니다.",
+  "- `@Policy Bot -b <질문>`",
+  "  정책서와 backend 로직을 함께 확인합니다.",
+  "- `@Policy Bot -f -b <질문>`",
+  "  정책서와 frontend·backend 로직을 함께 확인합니다.",
+  "",
+  "**정책 커밋 검토 (관리용)**",
+  "- `@Policy Bot -c <commit SHA>`",
+  "  해당 정책 커밋의 변경 내용을 정리합니다.",
+  "- `@Policy Bot -c <commit SHA> <질문>`",
+  "  해당 정책 커밋을 기준으로 질문에 답합니다.",
+  "",
+  "**질문 예시**",
+  "- `@Policy Bot 회원가입 정책과 현재 동작이 어떻게 연결되는지 설명해줘`",
+].join("\n");
+const UNKNOWN_FLAG_MESSAGE = (flag) => (
+  `지원하지 않는 플래그입니다: ${flag}\n사용법은 --help를 입력하세요.`
+);
+const QUESTION_REQUIRED_MESSAGE = "질문 내용을 입력해 주세요.\n예: -f 로그인 화면 오류 원인을 알려줘";
+const COMMIT_REQUIRED_MESSAGE = "커밋 ID를 입력해 주세요.\n예: -c 40자리커밋ID";
+const COMMIT_INVALID_MESSAGE = "커밋 ID는 40자리 또는 64자리 16진수여야 합니다.";
+const COMMIT_SUMMARY_QUESTION = "해당 정책 커밋의 변경 내용을 요약해줘.";
+const MISSING_SOURCE_MESSAGE = (role) => (
+  `${role} 저장소가 이 프로젝트에 설정되지 않았습니다. 관리자 설정을 확인하세요.`
+);
+const MAX_PENDING = 5 + 50;
+const RESERVED_ROLES = ["policy", "frontend", "backend"];
 
 function createTeamsMessageHandler({
   qa,
@@ -26,9 +65,8 @@ function createTeamsMessageHandler({
   accountId = null,
   botId = "",
   proactiveSend,
-  allowedUserIds = [],
-  allowedTeamIds = [],
-  maxPending = 3,
+  sourceNamesByRole = { policy: ["policy"], frontend: [], backend: [] },
+  maxPending = MAX_PENDING,
   dedupeTtlMs = 10 * 60_000,
   maxDedupeEntries = 1_000,
   now = Date.now,
@@ -45,10 +83,7 @@ function createTeamsMessageHandler({
   if (!Number.isInteger(maxDedupeEntries) || maxDedupeEntries < 1) {
     throw new TypeError("invalid maxDedupeEntries");
   }
-  const allowedUsers = idSet(allowedUserIds, "allowedUserIds");
-  const allowedTeams = idSet(allowedTeamIds, "allowedTeamIds");
-  if (!allowedUsers.size && !allowedTeams.size) throw new TypeError("Teams allowlist is required");
-
+  const normalizedSourceNamesByRole = normalizeSourceNamesByRole(sourceNamesByRole);
   const recent = new Map();
   const tasks = new Set();
   const abortController = new AbortController();
@@ -62,11 +97,15 @@ function createTeamsMessageHandler({
     const conversationType = activity.conversation.conversationType;
     if (!supportedConversation(conversationType)) return;
     if (conversationType !== "personal" && !activity.isRecipientMentioned()) return;
-    if (!allowedActivity(activity, allowedUsers, allowedTeams)) return;
 
     const message = normalizedQuestion(activity, conversationType);
     if (!message) return send(EMPTY_MESSAGE);
     if (Buffer.byteLength(message, "utf8") > MAX_MESSAGE_BYTES) return send(LARGE_MESSAGE);
+    const command = parseReservedMessage(message);
+    if (command.kind === "help") return send(HELP_MESSAGE);
+    if (command.kind === "error") return send(command.message);
+    const selected = sourceNamesForRoles(command.roles, normalizedSourceNamesByRole);
+    if (selected.error) return send(selected.error);
 
     const time = now();
     pruneRecent(recent, time);
@@ -82,8 +121,10 @@ function createTeamsMessageHandler({
     recent.set(eventKey, time + dedupeTtlMs);
 
     pending += 1;
+    let ackActivityId = null;
     try {
-      await send({ type: "typing" });
+      const acknowledgement = await send(START_MESSAGE);
+      ackActivityId = optionalActivityId(acknowledgement?.id);
     } catch (error) {
       pending -= 1;
       recent.delete(eventKey);
@@ -103,8 +144,12 @@ function createTeamsMessageHandler({
       service,
       env,
       accountId,
-      message,
+      message: command.question,
+      originalMessage: message,
+      sourceNames: selected.names,
+      ...(command.commitId ? { commitId: command.commitId } : {}),
       target,
+      ackActivityId,
       proactiveSend,
       logError,
       now,
@@ -136,9 +181,13 @@ async function answerInBackground({
   previousEventKey,
   service,
   env,
-  accountId,
+      accountId,
   message,
+  originalMessage,
+  sourceNames,
+  commitId,
   target,
+  ackActivityId,
   proactiveSend,
   logError,
   now,
@@ -151,10 +200,14 @@ async function answerInBackground({
       env,
       conversationId: target.conversationId,
       message,
+      originalMessage,
+      sourceNames,
+      ...(commitId ? { commitId } : {}),
       signal,
       eventKey,
       ...(accountId ? { accountId } : {}),
       ...(previousEventKey ? { previousEventKey } : {}),
+      ...(ackActivityId ? { ackActivityId } : {}),
     });
     if (result?.duplicate || signal.aborted) return;
     answer = String(result?.answer || "").trim();
@@ -163,7 +216,7 @@ async function answerInBackground({
     if (signal.aborted) return;
     logError("Teams question failed");
     try {
-      await proactiveSend({ ...target, text: ERROR_MESSAGE });
+      await deliverMessage({ proactiveSend, target, activityId: ackActivityId, text: ERROR_MESSAGE });
       await recordDelivery(eventStore, eventKey, "delivered", now, logError);
     } catch {
       logError("Teams reply failed");
@@ -172,13 +225,27 @@ async function answerInBackground({
     return;
   }
   try {
-    await proactiveSend({ ...target, text: answer });
+    await deliverMessage({ proactiveSend, target, activityId: ackActivityId, text: answer });
   } catch {
     logError("Teams reply failed");
     await recordDelivery(eventStore, eventKey, "delivery_failed", now, logError);
     return;
   }
   await recordDelivery(eventStore, eventKey, "delivered", now, logError);
+}
+
+async function deliverMessage({ proactiveSend, target, activityId, text }) {
+  try {
+    await proactiveSend({ ...target, ...(activityId ? { activityId } : {}), text });
+  } catch (error) {
+    if (!activityId) throw error;
+    await proactiveSend({ ...target, text });
+  }
+}
+
+function optionalActivityId(value) {
+  const id = String(value || "").trim();
+  return id && id.length <= 200 && !id.includes("\0") ? id : null;
 }
 
 async function recordDelivery(eventStore, eventKey, status, now, logError) {
@@ -215,19 +282,78 @@ function supportedConversation(value) {
   return value === "personal" || value === "groupChat" || value === "channel";
 }
 
-function allowedActivity(activity, allowedUsers, allowedTeams) {
-  return allowedUsers.has(activity.from?.aadObjectId)
-    || (activity.conversation.conversationType === "channel"
-      && (allowedTeams.has(activity.channelData?.team?.id)
-        || allowedTeams.has(activity.channelData?.team?.aadGroupId)));
+function parseReservedMessage(message) {
+  const input = String(message || "").trim();
+  const tokens = [...input.matchAll(/\S+/g)];
+  const roles = new Set(["policy"]);
+  let questionStart = input.length;
+  let commitId = null;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const tokenMatch = tokens[index];
+    const token = tokenMatch[0];
+    const tokenIndex = tokenMatch.index;
+    if (!token.startsWith("-")) {
+      questionStart = tokenIndex;
+      break;
+    }
+    if (token === "--help") return { kind: "help" };
+    if (token === "-f") roles.add("frontend");
+    else if (token === "-b") roles.add("backend");
+    else if (token === "-c") {
+      const value = tokens[index + 1]?.[0];
+      if (!value || value.startsWith("-")) {
+        return { kind: "error", message: COMMIT_REQUIRED_MESSAGE };
+      }
+      try {
+        commitId = normalizeCommitId(value, "commit ID");
+      } catch {
+        return { kind: "error", message: COMMIT_INVALID_MESSAGE };
+      }
+      index += 1;
+    } else return { kind: "error", message: UNKNOWN_FLAG_MESSAGE(token) };
+    questionStart = index + 1 < tokens.length ? tokens[index + 1].index : input.length;
+  }
+  const question = input.slice(questionStart).trim();
+  if (!question && !commitId) return { kind: "error", message: QUESTION_REQUIRED_MESSAGE };
+  return {
+    kind: "question",
+    question: question || COMMIT_SUMMARY_QUESTION,
+    roles: [...roles],
+    ...(commitId ? { commitId } : {}),
+  };
 }
 
-function idSet(values, name) {
-  const input = [...values];
-  if (input.some((value) => typeof value !== "string" || !value.trim())) {
-    throw new TypeError(`invalid ${name}`);
+function normalizeSourceNamesByRole(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new TypeError("sourceNamesByRole is required");
   }
-  return new Set(input.map((value) => value.trim()));
+  const result = {};
+  for (const role of RESERVED_ROLES) {
+    const names = value[role] === undefined ? [] : value[role];
+    if (!Array.isArray(names)) throw new TypeError("sourceNamesByRole is invalid");
+    result[role] = [...new Set(names.map((name) => normalizeSourceName(name)))];
+  }
+  if (!result.policy.includes("policy")) throw new TypeError("policy source is required");
+  return result;
+}
+
+function normalizeSourceName(value) {
+  const name = String(value || "").trim();
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) {
+    throw new TypeError("source name is invalid");
+  }
+  return name;
+}
+
+function sourceNamesForRoles(roles, sourceNamesByRole) {
+  const names = [];
+  for (const role of RESERVED_ROLES) {
+    if (!roles.includes(role)) continue;
+    const sourceNames = sourceNamesByRole[role];
+    if (sourceNames.length === 0) return { error: MISSING_SOURCE_MESSAGE(role) };
+    names.push(...sourceNames);
+  }
+  return { names: [...new Set(names)] };
 }
 
 function normalizedQuestion(activity, conversationType) {
@@ -257,7 +383,12 @@ async function main() {
   const settings = await settingsStore.get({ secrets: true });
   const projects = settingsProjects(settings);
   const codexEnv = botCodexEnvironment(process.env, join(dataDirectory, "codex"));
-  const runtime = await createPolicyBotRuntime({ codexEnv, dataDirectory, projects });
+  const runtime = await createPolicyBotRuntime({
+    codexEnv,
+    dataDirectory,
+    gitToken: settings.network.gitToken,
+    projects,
+  });
   let admin;
   let adapter;
   let bots = [];
@@ -372,17 +503,25 @@ function createProjectBots({
       service: project.scope.service,
       env: project.scope.env,
       accountId: project.codexAccountId,
-      allowedUserIds: project.teams.allowedUserIds,
-      allowedTeamIds: project.teams.allowedTeamIds,
-      proactiveSend: ({ conversationId, conversationType, rootMessageId, text }) => (
-        conversationType === "channel"
-          ? app.reply(conversationId, rootMessageId, text)
-          : app.send(conversationId, text)
-      ),
+      sourceNamesByRole: sourceNamesForProject(project.sources),
+      proactiveSend: ({ conversationId, conversationType, rootMessageId, activityId, text }) => {
+        const message = activityId ? { type: "message", id: activityId, text } : text;
+        return conversationType === "channel"
+          ? app.reply(conversationId, rootMessageId, message)
+          : app.send(conversationId, message);
+      },
     });
     app.on("message", handler.handle);
     return { app, endpoint, handler, projectId: project.id };
   });
+}
+
+function sourceNamesForProject(sources) {
+  if (!Array.isArray(sources)) return undefined;
+  return sources.reduce((result, source) => {
+    if (Object.hasOwn(result, source.role)) result[source.role].push(source.name);
+    return result;
+  }, { policy: [], frontend: [], backend: [] });
 }
 
 async function startTeamsApps({ adapter, bots, port }) {
@@ -427,6 +566,8 @@ export {
   BUSY_MESSAGE,
   EMPTY_MESSAGE,
   ERROR_MESSAGE,
+  START_MESSAGE,
+  HELP_MESSAGE,
   LARGE_MESSAGE,
   botCodexEnvironment,
   createProjectBots,

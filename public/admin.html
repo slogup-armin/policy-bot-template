@@ -43,7 +43,7 @@
           <h2 id="hero-title">봇 운영 현황</h2>
           <p>프로젝트, 계정, 대화를 한곳에서 관리합니다.</p>
         </div>
-        <button id="refresh-button" class="quiet-button" type="button">새로고침</button>
+        <button id="refresh-button" class="icon-button" type="button" aria-label="새로고침" title="새로고침">↻</button>
       </section>
 
       <section class="summary-grid" aria-label="운영 요약">
@@ -66,24 +66,19 @@
 
       <p id="notice" class="notice" role="status" aria-live="polite"></p>
 
-      <section class="panel" aria-labelledby="settings-title">
-        <div class="panel-heading">
-          <div>
-            <p class="eyebrow">Teams</p>
-            <h2 id="settings-title">프로젝트</h2>
-          </div>
-          <button id="new-project-button" type="button">프로젝트 추가</button>
-        </div>
-        <div id="projects" class="project-grid" aria-live="polite"></div>
-      </section>
-
       <section class="panel compact-panel" aria-label="공통 설정">
-        <details id="network-details" class="compact-details" title="모든 프로젝트가 이 ngrok 하나를 공유하고 프로젝트명으로 URL path가 자동 생성됩니다.">
-          <summary><span>ngrok 설정</span><span id="network-summary" class="summary-value">미설정</span></summary>
+        <details id="network-details" class="compact-details" title="모든 프로젝트가 Git 인증과 ngrok 하나를 공유합니다.">
+          <summary><span>공통 연결 설정</span><span id="network-summary" class="summary-value">미설정</span></summary>
           <form id="network-form" class="network-form">
             <div>
+              <label for="git-token">Git 토큰 <span id="git-token-state" class="field-state"></span></label>
+              <input id="git-token" name="gitToken" type="password" autocomplete="new-password" placeholder="기존 값 유지">
+              <small>저장소 읽기에 사용합니다. Classic PAT는 쓰기 권한도 포함하므로 짧은 만료를 권장합니다.</small>
+            </div>
+            <div>
               <label for="ngrok-domain">도메인</label>
-              <input id="ngrok-domain" name="ngrokDomain" placeholder="bot.example.ngrok.app">
+              <input id="ngrok-domain" name="ngrokDomain" placeholder="https://bot.example.ngrok.app">
+              <small>https://를 포함해 입력해도 저장 시 자동 정리됩니다.</small>
             </div>
             <div>
               <label for="ngrok-authtoken">authtoken <span id="ngrok-token-state" class="field-state"></span></label>
@@ -106,13 +101,27 @@
         </details>
       </section>
 
+      <section class="panel" aria-labelledby="settings-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">Teams</p>
+            <h2 id="settings-title">프로젝트</h2>
+          </div>
+          <button id="new-project-button" type="button">프로젝트 추가</button>
+        </div>
+        <div id="projects" class="project-grid" aria-live="polite"></div>
+      </section>
+
       <section class="panel" aria-labelledby="conversations-title">
         <div class="panel-heading">
           <div>
             <p class="eyebrow">기록</p>
             <h2 id="conversations-title">대화</h2>
           </div>
-          <span id="conversation-count" class="count"></span>
+          <div class="panel-heading-actions">
+            <span id="conversation-count" class="count"></span>
+            <a class="quiet-link" href="/admin/conversations">전체 대화 보기</a>
+          </div>
         </div>
         <div class="table-wrap">
           <table>
@@ -223,14 +232,7 @@
             <label for="teams-password">Client secret 값 <span id="teams-password-state" class="field-state"></span></label>
             <input id="teams-password" name="password" type="password" autocomplete="new-password" placeholder="기존 값 유지">
           </div>
-          <div>
-            <label for="allowed-user-ids">허용 사용자 ID</label>
-            <textarea id="allowed-user-ids" name="allowedUserIds" rows="3" placeholder="한 줄에 하나"></textarea>
-          </div>
-          <div>
-            <label for="allowed-team-ids">허용 Team ID</label>
-            <textarea id="allowed-team-ids" name="allowedTeamIds" rows="3" placeholder="한 줄에 하나"></textarea>
-          </div>
+          <p class="field-hint wide-field">Tenant 인증을 통과한 조직 사용자가 사용할 수 있습니다. 채널·그룹 대화는 봇 멘션이 필요합니다.</p>
         </div>
       </fieldset>
 
@@ -252,6 +254,12 @@
         </div>
         <datalist id="source-names"></datalist>
         <div id="guide-rows" class="repeating-rows"></div>
+        <div class="fieldset-heading subheading">
+          <strong>AI 전달 프롬프트 미리보기</strong>
+          <button id="copy-reading-prompt" class="quiet-button small-button" type="button">복사</button>
+        </div>
+        <p class="field-hint">commit과 질문은 실제 응답 생성 시 확정됩니다.</p>
+        <pre id="reading-prompt-preview" class="prompt-preview"></pre>
       </fieldset>
 
       <p id="project-status" class="notice" role="status" aria-live="polite"></p>
@@ -274,6 +282,7 @@
     <label for="source-path-filter">경로 검색</label>
     <input id="source-path-filter" type="search" autocomplete="off" placeholder="예: docs 또는 src/main">
     <div id="source-paths" class="source-paths" aria-live="polite"></div>
+    <div id="source-path-notes" class="source-path-notes"></div>
     <div class="dialog-actions">
       <button id="apply-source-paths" type="button">선택 반영</button>
     </div>

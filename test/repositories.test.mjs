@@ -81,6 +81,35 @@ test("같은 basis는 resume하고 저장소 HEAD 하나가 바뀌면 rotate한�
   assert.notEqual(third.basis.repositories.frontend, previousBasis.repositories.frontend);
 });
 
+test("Git source 설정이 바뀌면 이전 cache가 아닌 새 scope를 동기화한다", async () => {
+  const fixture = await projectFixture();
+  await fixture.repositories.sync(scope);
+
+  const policy = await gitRepository(fixture.root, "policy-new");
+  const backend = await gitRepository(fixture.root, "backend-new");
+  const frontend = await gitRepository(fixture.root, "frontend-new");
+  const changedProject = {
+    ...scope,
+    policy: { url: policy.url, branch: "main" },
+    repositories: [
+      { name: "backend", url: backend.url, branch: "main" },
+      { name: "frontend", url: frontend.url, branch: "main" },
+    ],
+  };
+  const changedRepositories = createRepositoryManager({
+    dataDirectory: fixture.dataDirectory,
+    projects: [changedProject],
+  });
+
+  const synced = await changedRepositories.sync(scope);
+
+  assert.notEqual(synced.workingDirectory, fixture.scopePath);
+  assert.equal(synced.basis.policy, await policy.head());
+  assert.equal(synced.basis.repositories.backend, await backend.head());
+  assert.equal(synced.basis.repositories.frontend, await frontend.head());
+  assert.notDeepEqual(await readdir(fixture.scopePath), []);
+});
+
 test("dirty checkout은 Codex 실행 전에 거부한다", async () => {
   const fixture = await projectFixture();
   await fixture.repositories.sync(scope);
@@ -218,7 +247,11 @@ test("중단된 clone은 임시 경로를 남기지 않는다", async () => {
   controller.abort();
   await assert.rejects(syncing, RepositorySyncError);
 
-  const path = join(dataDirectory, "scopes", scopeId(scope.service, scope.env));
+  const path = join(dataDirectory, "scopes", scopeId(scope.service, scope.env, {
+    ...scope,
+    policy: { url: "https://git.example.com/policy.git", branch: "main" },
+    repositories: [{ name: "backend", url: "https://git.example.com/backend.git", branch: "main" }],
+  }));
   assert.deepEqual(await readdir(path), []);
 });
 
@@ -394,6 +427,28 @@ test("Git source를 임시 clone해 선택 가능한 tracked 경로만 반환한
   assert.deepEqual(await readdir(join(dataDirectory, "repository-inspections")), []);
 });
 
+test("Git 토큰은 원격 clone에만 전달하고 결과에는 노출하지 않는다", async () => {
+  const root = await temporaryDirectory();
+  const token = "git-private-token";
+  const calls = [];
+  const result = await inspectRepository({
+    dataDirectory: join(root, "data"),
+    gitToken: token,
+    url: "https://github.com/example/private.git",
+    branch: "main",
+    runGitCommand: async (args, _cwd, options = {}) => {
+      calls.push({ args, options });
+      if (args[0] === "clone") return "";
+      if (args[0] === "rev-parse") return `${"a".repeat(40)}\n`;
+      return "100644 blob 0123456789abcdef\tREADME.md\0";
+    },
+  });
+
+  assert.equal(calls[0].options.gitToken, token);
+  assert(calls.slice(1).every(({ options }) => options.gitToken === undefined));
+  assert.equal(JSON.stringify(result).includes(token), false);
+});
+
 async function projectFixture({ backendUrl = null, context } = {}) {
   const root = await temporaryDirectory();
   const policy = await gitRepository(root, "policy");
@@ -416,13 +471,22 @@ async function projectFixture({ backendUrl = null, context } = {}) {
     }, null, 2)}\n`,
   );
   const dataDirectory = join(root, "data");
+  const project = {
+    ...scope,
+    policy: { url: policy.url, branch: "main" },
+    repositories: [
+      { name: "backend", url: backendUrl || backend.url, branch: "main" },
+      { name: "frontend", url: frontend.url, branch: "main" },
+    ],
+  };
   const scopePath = join(
     dataDirectory,
     "scopes",
-    scopeId(scope.service, scope.env),
+    scopeId(scope.service, scope.env, project),
   );
   return {
     root,
+    dataDirectory,
     policy,
     backend,
     frontend,

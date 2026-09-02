@@ -24,14 +24,19 @@ test("설정을 원자 파일에 저장하고 secret은 공개 결과에서 제�
   const store = createSettingsStore({ filePath });
   assert.deepEqual(await store.initialize(), {
     version: 1,
-    network: { ngrokDomain: "", ngrokAuthtokenConfigured: false },
+    network: {
+      gitTokenConfigured: false,
+      ngrokDomain: "",
+      ngrokAuthtokenConfigured: false,
+    },
     projects: [],
     restartRequired: false,
   });
   assert.equal((await stat(filePath)).mode & 0o777, 0o600);
 
   await store.updateNetwork({
-    ngrokDomain: "company.ngrok.app",
+    gitToken: "git-private-token",
+    ngrokDomain: "https://company.ngrok.app",
     ngrokAuthtoken: "ngrok-private-token",
   });
   const created = await store.createProject(project());
@@ -42,10 +47,12 @@ test("설정을 원자 파일에 저장하고 secret은 공개 결과에서 제�
 
   const publicValue = await store.get();
   assert.equal(publicValue.network.ngrokAuthtokenConfigured, true);
+  assert.equal(publicValue.network.gitTokenConfigured, true);
   assert.equal(publicValue.restartRequired, true);
   assert.equal(JSON.stringify(publicValue).includes("private"), false);
   const stored = JSON.parse(await readFile(filePath, "utf8"));
   assert.equal(stored.network.ngrokAuthtoken, "ngrok-private-token");
+  assert.equal(stored.network.gitToken, "git-private-token");
   assert.equal(stored.projects[0].teams.password, "teams-private-secret");
 });
 
@@ -70,23 +77,29 @@ test("빈 secret 수정은 보존하고 null은 비활성 프로젝트에서 삭
   const root = await temporaryDirectory();
   const store = createSettingsStore({ filePath: join(root, "settings.json") });
   await store.initialize();
-  await store.updateNetwork({ ngrokAuthtoken: "token-a", ngrokDomain: "bot.ngrok.app" });
+  await store.updateNetwork({
+    gitToken: "git-token-a",
+    ngrokAuthtoken: "token-a",
+    ngrokDomain: "bot.ngrok.app",
+  });
   await store.createProject(project({ enabled: false }));
 
-  await store.updateNetwork({ ngrokAuthtoken: "" });
+  await store.updateNetwork({ gitToken: "", ngrokAuthtoken: "" });
   await store.updateProject("orders-dev", { teams: { password: "", appId: APP_ID } });
   let settings = await store.get({ secrets: true });
   assert.equal(settings.network.ngrokAuthtoken, "token-a");
+  assert.equal(settings.network.gitToken, "git-token-a");
   assert.equal(settings.projects[0].teams.password, "teams-private-secret");
 
-  await store.updateNetwork({ ngrokAuthtoken: null });
+  await store.updateNetwork({ gitToken: null, ngrokAuthtoken: null });
   await store.updateProject("orders-dev", { teams: { password: null } });
   settings = await store.get({ secrets: true });
   assert.equal(settings.network.ngrokAuthtoken, "");
+  assert.equal(settings.network.gitToken, "");
   assert.equal(settings.projects[0].teams.password, "");
 });
 
-test("활성 프로젝트의 Teams·allowlist·정책 및 코드 source를 검증한다", () => {
+test("활성 프로젝트의 Teams·정책 및 코드 source를 검증한다", () => {
   assert.equal(normalizeSettings(settings([
     project({ name: "기존 표시 이름" }),
   ])).projects[0].name, "orders-dev");
@@ -102,12 +115,9 @@ test("활성 프로젝트의 Teams·allowlist·정책 및 코드 source를 검�
     () => normalizeSettings(settings([project({ teams: { ...project().teams, password: "" } })])),
     /Teams credentials/,
   );
-  assert.throws(
-    () => normalizeSettings(settings([project({
-      teams: { ...project().teams, allowedUserIds: [], allowedTeamIds: [] },
-    })])),
-    /allowlist/,
-  );
+  assert.equal(normalizeSettings(settings([project({
+    teams: { ...project().teams, allowedUserIds: [], allowedTeamIds: [] },
+  })])).projects[0].enabled, true);
   assert.throws(
     () => normalizeSettings(settings([project({
       sources: project().sources.filter(({ name }) => name !== "policy"),
@@ -251,7 +261,11 @@ test("손상 설정을 자동 덮어쓰지 않는다", async () => {
 function settings(projects) {
   return {
     version: 1,
-    network: { ngrokDomain: "company.ngrok.app", ngrokAuthtoken: "token" },
+    network: {
+      gitToken: "git-token",
+      ngrokDomain: "company.ngrok.app",
+      ngrokAuthtoken: "token",
+    },
     projects,
   };
 }

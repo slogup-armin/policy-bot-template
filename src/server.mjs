@@ -7,6 +7,7 @@ import {
   CodexTimeoutError,
   createCodexClientPool,
   createCodexQa,
+  QueueFullError,
   verifyCodexLogin,
   verifyCodexSandbox,
 } from "./codex.mjs";
@@ -56,6 +57,8 @@ function createPolicyBotRequestHandler({ qa }) {
               ? 503
               : error instanceof CodexTimeoutError
                 ? 504
+                : error instanceof QueueFullError
+                  ? 429
                 : 502;
       const message = error instanceof RequestError
         ? error.message
@@ -67,6 +70,8 @@ function createPolicyBotRequestHandler({ qa }) {
               ? "session storage unavailable"
               : status === 504
                 ? "Codex timed out"
+                : status === 429
+                  ? "project queue is full"
                 : "Codex request failed";
       return sendJson(response, status, { ok: false, error: message });
     }
@@ -162,6 +167,7 @@ async function createPolicyBotQa(options = {}) {
 
 async function createPolicyBotRuntime({
   dataDirectory = resolve(process.env.DATA_DIR || "data"),
+  gitToken = "",
   projectsFile = resolve(process.env.PROJECTS_FILE || "config/projects.json"),
   projects,
   codexEnv,
@@ -171,7 +177,11 @@ async function createPolicyBotRuntime({
   sandboxPreflight = verifyCodexSandbox,
 } = {}) {
   const configuredProjects = projects === undefined ? await loadProjects(projectsFile) : projects;
-  const repositories = createRepositoryManager({ dataDirectory, projects: configuredProjects });
+  const repositories = createRepositoryManager({
+    dataDirectory,
+    gitToken,
+    projects: configuredProjects,
+  });
   const clients = createCodexClientPool({ codexEnv });
   const preflightAccount = async (accountId) => {
     const accountEnv = clients.environment(accountId);
@@ -183,6 +193,7 @@ async function createPolicyBotRuntime({
     defaultAccountId,
   });
   await sessions.initialize();
+  await sessions.interruptPendingTurns();
   const preflight = async (requiredAccountIds = []) => {
     const accounts = await sessions.listAccounts();
     const required = new Set(requiredAccountIds.map(normalizeCodexAccountId));

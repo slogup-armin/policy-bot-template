@@ -12,7 +12,7 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-
 const SOURCE_ROLES = new Set(["policy", "backend", "frontend"]);
 const EMPTY_SETTINGS = Object.freeze({
   version: SETTINGS_VERSION,
-  network: Object.freeze({ ngrokDomain: "", ngrokAuthtoken: "" }),
+  network: Object.freeze({ gitToken: "", ngrokDomain: "", ngrokAuthtoken: "" }),
   projects: Object.freeze([]),
 });
 
@@ -160,6 +160,7 @@ function normalizeSettings(value) {
 function normalizeNetwork(value) {
   if (!isObject(value)) throw new SettingsError("INVALID", "network settings are invalid");
   return {
+    gitToken: secret(value.gitToken, "Git token"),
     ngrokDomain: domain(value.ngrokDomain),
     ngrokAuthtoken: secret(value.ngrokAuthtoken, "NGROK_AUTHTOKEN"),
   };
@@ -193,9 +194,6 @@ function normalizeProject(value) {
     }
     if (!teams.appId || !teams.password || !teams.tenantId) {
       throw new SettingsError("INVALID", "enabled project requires Teams credentials");
-    }
-    if (!teams.allowedUserIds.length && !teams.allowedTeamIds.length) {
-      throw new SettingsError("INVALID", "enabled project requires a Teams allowlist");
     }
     if (!sources.some(({ name: sourceName, role }) => sourceName === "policy" && role === "policy")
       || sources.length < 2) {
@@ -249,8 +247,8 @@ function normalizeTeams(value) {
     appId: optionalUuid(value.appId, "TEAMS_APP_ID"),
     password: secret(value.password, "TEAMS_PASSWORD"),
     tenantId: optionalUuid(value.tenantId, "TEAMS_TENANT_ID"),
-    allowedUserIds: idList(value.allowedUserIds, "Teams users"),
-    allowedTeamIds: idList(value.allowedTeamIds, "Teams teams"),
+    allowedUserIds: idList(value.allowedUserIds || [], "Teams users"),
+    allowedTeamIds: idList(value.allowedTeamIds || [], "Teams teams"),
   };
 }
 
@@ -327,8 +325,7 @@ function settingsFromLegacyProjects(projects, source = {}) {
   const tenantId = firstValue(source.TEAMS_TENANT_ID, source.TENANT_ID);
   const allowedUserIds = commaSeparatedValues(source.TEAMS_ALLOWED_USERS);
   const allowedTeamIds = commaSeparatedValues(source.TEAMS_ALLOWED_TEAMS);
-  const legacyCredentials = [appId, password, tenantId].some(Boolean)
-    || allowedUserIds.length > 0 || allowedTeamIds.length > 0;
+  const legacyCredentials = [appId, password, tenantId].some(Boolean);
   if (!projects.length && legacyCredentials) {
     throw new SettingsError("INVALID", "legacy Teams credentials require a project configuration");
   }
@@ -364,8 +361,7 @@ function settingsFromLegacyProjects(projects, source = {}) {
     return {
       id,
       name: id,
-      enabled: selected && Boolean(appId && password && tenantId
-        && (allowedUserIds.length || allowedTeamIds.length)),
+      enabled: selected && Boolean(appId && password && tenantId),
       codexAccountId: firstValue(source.POLICY_BOT_CODEX_ACCOUNT_ID) || "default",
       scope: { service: project.service, env: project.env },
       messagingPath: selected ? "/api/messages" : `/api/messages/${id}`,
@@ -385,6 +381,7 @@ function settingsFromLegacyProjects(projects, source = {}) {
   return normalizeSettings({
     version: SETTINGS_VERSION,
     network: {
+      gitToken: firstValue(source.POLICY_BOT_GIT_TOKEN),
       ngrokDomain: firstValue(source.NGROK_DOMAIN),
       ngrokAuthtoken: firstValue(source.NGROK_AUTHTOKEN),
     },
@@ -422,12 +419,13 @@ function commaSeparatedValues(value) {
 
 function mergeNetwork(current, patch) {
   if (!isObject(patch)) throw new SettingsError("INVALID", "network patch is invalid");
-  const token = patch.ngrokAuthtoken === "" || patch.ngrokAuthtoken === undefined
-    ? current.ngrokAuthtoken
-    : patch.ngrokAuthtoken === null ? "" : patch.ngrokAuthtoken;
+  const preserveSecret = (value, saved) => value === "" || value === undefined
+    ? saved
+    : value === null ? "" : value;
   return {
+    gitToken: preserveSecret(patch.gitToken, current.gitToken),
     ngrokDomain: patch.ngrokDomain === undefined ? current.ngrokDomain : patch.ngrokDomain,
-    ngrokAuthtoken: token,
+    ngrokAuthtoken: preserveSecret(patch.ngrokAuthtoken, current.ngrokAuthtoken),
   };
 }
 
@@ -451,6 +449,7 @@ function publicSettings(settings, restartRequired = false) {
   return {
     version: settings.version,
     network: {
+      gitTokenConfigured: Boolean(settings.network.gitToken),
       ngrokDomain: settings.network.ngrokDomain,
       ngrokAuthtokenConfigured: Boolean(settings.network.ngrokAuthtoken),
     },
@@ -510,14 +509,15 @@ async function writeSettings(filePath, value) {
 }
 
 function domain(value) {
-  const normalized = String(value || "").trim().toLowerCase();
+  const input = String(value || "").trim().toLowerCase();
+  const normalized = input.replace(/^https:\/\//, "");
   if (!normalized) return "";
   try {
     const url = new URL(`https://${normalized}`);
     if (url.host !== normalized || url.hostname !== normalized || url.pathname !== "/"
       || url.username || url.password || !url.hostname.includes(".")) throw new Error();
   } catch {
-    throw new SettingsError("INVALID", "NGROK_DOMAIN must be a hostname without scheme or path");
+    throw new SettingsError("INVALID", "NGROK_DOMAIN must be a hostname with optional https scheme");
   }
   return normalized;
 }

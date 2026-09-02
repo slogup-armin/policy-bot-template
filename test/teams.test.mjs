@@ -4,7 +4,9 @@ import {
   BUSY_MESSAGE,
   EMPTY_MESSAGE,
   ERROR_MESSAGE,
+  HELP_MESSAGE,
   LARGE_MESSAGE,
+  START_MESSAGE,
   botCodexEnvironment,
   createProjectBots,
   createTeamsShutdown,
@@ -24,7 +26,7 @@ test("DM 질문을 백그라운드에서 답하고 Teams conversation을 세션 
   const harness = createHarness({ qa: { ask: () => gate.promise } });
 
   await harness.handler.handle(harness.context(activity({ text: " 정책은? " })));
-  assert.deepEqual(harness.sent, [{ type: "typing" }]);
+  assert.deepEqual(harness.sent, [START_MESSAGE]);
   assert.equal(harness.proactive.length, 0);
 
   gate.resolve({ answer: "근거 답변" });
@@ -36,6 +38,8 @@ test("DM 질문을 백그라운드에서 답하고 Teams conversation을 세션 
     env: ENV,
     conversationId: "conversation-1",
     message: "정책은?",
+    originalMessage: "정책은?",
+    sourceNames: ["policy"],
     eventKey: teamsEventKey(TENANT_ID, "conversation-1", "100"),
   });
   assert.deepEqual(harness.proactive, [{
@@ -48,6 +52,40 @@ test("DM 질문을 백그라운드에서 답하고 Teams conversation을 세션 
     eventKey: teamsEventKey(TENANT_ID, "conversation-1", "100"),
     status: "delivered",
   }]);
+});
+
+test("시작 메시지 ID가 있으면 같은 Teams 메시지를 최종 답변으로 수정한다", async () => {
+  const harness = createHarness({ ackActivityId: "ack-1" });
+
+  await harness.handler.handle(harness.context(activity()));
+  await harness.handler.waitForIdle();
+
+  assert.deepEqual(harness.sent, [START_MESSAGE]);
+  assert.deepEqual(harness.proactive, [{
+    conversationId: "conversation-1",
+    conversationType: "personal",
+    rootMessageId: "100",
+    activityId: "ack-1",
+    text: "답",
+  }]);
+});
+
+test("시작 메시지 수정이 실패하면 최종 답변을 새 메시지로 보낸다", async () => {
+  const harness = createHarness({
+    ackActivityId: "ack-1",
+    sendProactively: async ({ activityId }) => {
+      if (activityId) throw new Error("update failed");
+    },
+  });
+
+  await harness.handler.handle(harness.context(activity()));
+  await harness.handler.waitForIdle();
+
+  assert.deepEqual(harness.proactive.map(({ activityId, text }) => ({ activityId, text })), [
+    { activityId: "ack-1", text: "답" },
+    { activityId: undefined, text: "답" },
+  ]);
+  assert.equal(harness.deliveries[0].status, "delivered");
 });
 
 test("채널은 bot mention만 처리하고 해당 mention만 질문에서 제거한다", async () => {
@@ -92,19 +130,141 @@ test("채널 링크의 groupId로 해당 Team을 허용한다", async () => {
   assert.equal(harness.calls.length, 1);
 });
 
-test("다른 tenant, 빈 질문, 과대 질문을 Codex에 보내지 않는다", async () => {
+test("다른 tenant, 빈 질문, 과대 질문만 Codex에 보내지 않는다", async () => {
   const harness = createHarness();
   await harness.handler.handle(harness.context(activity({ tenantId: "other" })));
   await harness.handler.handle(harness.context(activity({ id: "unauthorized", aadObjectId: "other" })));
   await harness.handler.handle(harness.context(activity({ id: "101", text: "   " })));
   await harness.handler.handle(harness.context(activity({ id: "102", text: "가".repeat(8193) })));
 
-  assert.equal(harness.calls.length, 0);
-  assert.deepEqual(harness.sent, [EMPTY_MESSAGE, LARGE_MESSAGE]);
+  assert.equal(harness.calls.length, 1);
+  assert.deepEqual(harness.sent, [START_MESSAGE, EMPTY_MESSAGE, LARGE_MESSAGE]);
+});
 
-  const teamOnly = createHarness({ allowedUserIds: [], allowedTeamIds: ["team-1"] });
-  await teamOnly.handler.handle(teamOnly.context(activity({ teamId: "team-1" })));
-  assert.equal(teamOnly.calls.length, 0);
+test("--help는 Codex와 시작 메시지 없이 사용법을 반환한다", async () => {
+  const harness = createHarness({ qa: { ask: async () => ({ answer: "호출되면 안 됨" }) } });
+
+  assert.match(HELP_MESSAGE, /^\*\*Policy Bot 사용법\*\*/);
+  assert.match(HELP_MESSAGE, /\*\*기본 질문\*\*/);
+  assert.match(HELP_MESSAGE, /- `@Policy Bot -f <질문>`/);
+  assert.match(HELP_MESSAGE, /\*\*정책 커밋 검토 \(관리용\)\*\*/);
+  assert.match(HELP_MESSAGE, /- `@Policy Bot -c <commit SHA>`/);
+  assert.doesNotMatch(HELP_MESSAGE, /입력 규칙/);
+  assert.doesNotMatch(HELP_MESSAGE, / {4,}/);
+
+  await harness.handler.handle(harness.context(activity({ text: "--help" })));
+  await harness.handler.handle(harness.context(activity({ id: "101", text: "-f --help 질문" })));
+  await harness.handler.waitForIdle();
+
+  assert.deepEqual(harness.calls, []);
+  assert.deepEqual(harness.sent, [HELP_MESSAGE, HELP_MESSAGE]);
+  assert.deepEqual(harness.proactive, []);
+  assert.deepEqual(harness.deliveries, []);
+});
+
+test("예약어 순서는 무관하고 Teams 원문과 Codex 질문을 분리한다", async () => {
+  const harness = createHarness({
+    sourceNamesByRole: {
+      policy: ["policy"],
+      frontend: ["frontend-web", "frontend-admin"],
+      backend: ["backend-api"],
+    },
+  });
+
+  await harness.handler.handle(harness.context(activity({ text: "-b -f 화면 오류를 알려줘" })));
+  await harness.handler.waitForIdle();
+
+  const [{ signal, ...call }] = harness.calls;
+  assert(signal instanceof AbortSignal);
+  assert.deepEqual(call, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation-1",
+    message: "화면 오류를 알려줘",
+    originalMessage: "-b -f 화면 오류를 알려줘",
+    sourceNames: ["policy", "frontend-web", "frontend-admin", "backend-api"],
+    eventKey: teamsEventKey(TENANT_ID, "conversation-1", "100"),
+  });
+});
+
+test("-c 커밋만 보내면 정책 커밋 요약 질문으로 전달한다", async () => {
+  const harness = createHarness();
+  const commitId = "2F31C2C0A699C5565FC125FDA44CA12CD0FE9CA2";
+
+  await harness.handler.handle(harness.context(activity({ text: `-c ${commitId}` })));
+  await harness.handler.waitForIdle();
+
+  const [{ signal, ...call }] = harness.calls;
+  assert(signal instanceof AbortSignal);
+  assert.deepEqual(call, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation-1",
+    message: "해당 정책 커밋의 변경 내용을 요약해줘.",
+    originalMessage: `-c ${commitId}`,
+    sourceNames: ["policy"],
+    commitId: commitId.toLowerCase(),
+    eventKey: teamsEventKey(TENANT_ID, "conversation-1", "100"),
+  });
+});
+
+test("-c는 -f·-b와 조합되고 커스텀 질문을 보존한다", async () => {
+  const harness = createHarness({
+    sourceNamesByRole: {
+      policy: ["policy"],
+      frontend: ["frontend"],
+      backend: ["backend"],
+    },
+  });
+  const commitId = "a".repeat(40);
+
+  await harness.handler.handle(harness.context(activity({
+    text: `-b -c ${commitId} -f 화면 영향 범위를 설명해줘`,
+  })));
+  await harness.handler.waitForIdle();
+
+  const [{ signal, ...call }] = harness.calls;
+  assert(signal instanceof AbortSignal);
+  assert.deepEqual(call, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "conversation-1",
+    message: "화면 영향 범위를 설명해줘",
+    originalMessage: `-b -c ${commitId} -f 화면 영향 범위를 설명해줘`,
+    sourceNames: ["policy", "frontend", "backend"],
+    commitId,
+    eventKey: teamsEventKey(TENANT_ID, "conversation-1", "100"),
+  });
+});
+
+test("-c 커밋 ID가 없거나 형식이 틀리면 Codex에 보내지 않는다", async () => {
+  const harness = createHarness();
+
+  await harness.handler.handle(harness.context(activity({ text: "-c" })));
+  await harness.handler.handle(harness.context(activity({ id: "101", text: "-c nope" })));
+  await harness.handler.waitForIdle();
+
+  assert.deepEqual(harness.calls, []);
+  assert.match(harness.sent[0], /커밋 ID를 입력해 주세요/);
+  assert.match(harness.sent[1], /40자리 또는 64자리 16진수/);
+});
+
+test("지원하지 않는 플래그·질문 없는 플래그·없는 source는 Codex에 보내지 않는다", async () => {
+  const harness = createHarness({
+    sourceNamesByRole: { policy: ["policy"], frontend: [], backend: ["backend-api"] },
+  });
+
+  await harness.handler.handle(harness.context(activity({ text: "-x 질문" })));
+  await harness.handler.handle(harness.context(activity({ id: "101", text: "-f" })));
+  await harness.handler.handle(harness.context(activity({ id: "102", text: "-f 화면 질문" })));
+  await harness.handler.waitForIdle();
+
+  assert.equal(harness.calls.length, 0);
+  assert.equal(harness.sent.length, 3);
+  assert.match(harness.sent[0], /지원하지 않는 플래그입니다: -x/);
+  assert.match(harness.sent[0], /--help/);
+  assert.match(harness.sent[1], /질문 내용을 입력해 주세요/);
+  assert.match(harness.sent[2], /frontend 저장소가/);
 });
 
 test("동시 중복 activity는 한 번만 처리한다", async () => {
@@ -117,10 +277,10 @@ test("동시 중복 activity는 한 번만 처리한다", async () => {
     harness.handler.handle(harness.context(incoming)),
   ]);
   assert.equal(harness.calls.length, 1);
-  assert.deepEqual(harness.sent, [{ type: "typing" }]);
+  assert.deepEqual(harness.sent, [START_MESSAGE]);
 
   await harness.handler.handle(harness.context(incoming));
-  assert.deepEqual(harness.sent, [{ type: "typing" }]);
+  assert.deepEqual(harness.sent, [START_MESSAGE]);
 
   gate.resolve({ answer: "답" });
   await harness.handler.waitForIdle();
@@ -267,14 +427,14 @@ test("Codex 환경과 thread root를 검증한다", () => {
     teamsEventKey(TENANT_ID, "conversation-1", "100", "project-a"),
     teamsEventKey(TENANT_ID, "conversation-1", "100", "project-b"),
   );
-  assert.throws(() => createTeamsMessageHandler({
+  assert.doesNotThrow(() => createTeamsMessageHandler({
     qa: { ask() {} },
     eventStore: { finishTeamsEvent() {} },
     tenantId: TENANT_ID,
     service: SERVICE,
     env: ENV,
     proactiveSend() {},
-  }), /allowlist is required/);
+  }));
 });
 
 test("프로젝트별 Teams 자격증명과 endpoint를 별도 App에 연결한다", async () => {
@@ -419,8 +579,10 @@ function createHarness({
   qa = { ask: async () => ({ answer: "답" }) },
   eventStore = null,
   sendProactively = async () => {},
+  ackActivityId = null,
   allowedUserIds = ["user-aad-1"],
   allowedTeamIds = [],
+  sourceNamesByRole,
   maxPending = 3,
 } = {}) {
   const calls = [];
@@ -439,6 +601,7 @@ function createHarness({
     service: SERVICE,
     env: ENV,
     maxPending,
+    sourceNamesByRole,
     allowedUserIds,
     allowedTeamIds,
     proactiveSend: async (value) => {
@@ -456,7 +619,10 @@ function createHarness({
     handler,
     context: (incoming) => ({
       activity: incoming,
-      send: async (value) => { sent.push(value); },
+      send: async (value) => {
+        sent.push(value);
+        return ackActivityId ? { id: ackActivityId } : undefined;
+      },
     }),
   };
 }

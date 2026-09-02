@@ -7,17 +7,17 @@
   const elements = Object.fromEntries([
     "account-count", "account-form", "account-id", "accounts", "account-details", "account-summary", "add-guide-entry", "add-source", "admin-token",
     "apply-source-paths",
-    "allowed-team-ids", "allowed-user-ids", "cancel-login", "cancel-project", "close-conversation",
+    "cancel-login", "cancel-project", "close-conversation",
     "close-login", "close-project", "close-source-picker", "connection-state", "conversation-count", "conversation-dialog",
-    "conversation-meta", "conversation-summary-count", "conversation-title", "conversations", "copy-code", "dashboard",
-    "device-account", "device-code", "device-link", "device-pending", "device-status", "guide-rows",
+    "conversation-meta", "conversation-summary-count", "conversation-title", "conversations", "copy-code", "copy-reading-prompt", "dashboard",
+    "device-account", "device-code", "device-link", "device-pending", "device-status", "git-token", "git-token-state", "guide-rows",
     "login-dialog", "login-form", "login-panel", "logout-button", "more-turns", "network-form",
     "new-project-button", "next-page", "ngrok-authtoken", "ngrok-domain", "ngrok-token-state",
     "network-details", "network-summary", "notice", "page-state", "previous-page", "project-count", "project-dialog", "project-dialog-title",
     "project-account-connect", "project-account-id", "project-codex-account", "project-enabled",
     "project-endpoint-preview", "project-form", "project-name", "project-status", "projects",
-    "readiness-blockers", "readiness-checks", "readiness-overall",
-    "reading-instructions", "refresh-button", "source-names", "source-path-filter", "source-paths",
+    "readiness-blockers", "readiness-checks", "readiness-overall", "reading-instructions", "reading-prompt-preview",
+    "refresh-button", "source-names", "source-path-filter", "source-path-notes", "source-paths",
     "source-picker-dialog", "source-picker-meta", "source-picker-title", "source-rows", "teams-app-id",
     "teams-password", "teams-password-state", "teams-tenant-id", "turns",
   ].map((id) => [id, document.getElementById(id)]));
@@ -28,6 +28,7 @@
   let conversationNextCursor = null;
   let conversationCursorHistory = [];
   let conversationRequestId = 0;
+  let conversationPollTimer = null;
   let currentConversation = null;
   let editingProjectId = null;
   let editingProjectPasswordConfigured = false;
@@ -85,6 +86,8 @@
   });
   elements["source-path-filter"].addEventListener("input", renderSourcePaths);
   elements["apply-source-paths"].addEventListener("click", applySourcePaths);
+  elements["reading-instructions"].addEventListener("input", updateReadingPromptPreview);
+  elements["copy-reading-prompt"].addEventListener("click", copyReadingPrompt);
 
   async function unlock(generation) {
     try {
@@ -115,6 +118,8 @@
     conversationNextCursor = null;
     conversationCursorHistory = [];
     clearTimeout(loginTimer);
+    clearTimeout(conversationPollTimer);
+    conversationPollTimer = null;
     loginTimer = null;
     loginAccountId = null;
     projectLoginAccountId = null;
@@ -152,6 +157,7 @@
     elements["network-form"].reset();
     elements["source-rows"].replaceChildren();
     elements["guide-rows"].replaceChildren();
+    elements["reading-prompt-preview"].textContent = "";
     elements["more-turns"].hidden = true;
     elements["device-account"].textContent = "";
     elements["device-code"].textContent = "";
@@ -214,6 +220,10 @@
   }
 
   function renderSettings() {
+    elements["git-token"].value = "";
+    elements["git-token-state"].textContent = settings.network?.gitTokenConfigured
+      ? "(저장됨)"
+      : "(미설정)";
     elements["ngrok-domain"].value = settings.network?.ngrokDomain || "";
     elements["ngrok-authtoken"].value = "";
     elements["ngrok-token-state"].textContent = settings.network?.ngrokAuthtokenConfigured
@@ -281,12 +291,13 @@
       await api("/api/admin/network", {
         method: "PATCH",
         body: JSON.stringify({
+          gitToken: elements["git-token"].value.trim(),
           ngrokDomain: elements["ngrok-domain"].value.trim(),
           ngrokAuthtoken: elements["ngrok-authtoken"].value.trim(),
         }),
       });
       await Promise.all([loadSettings(), loadReadiness()]);
-      setNotice("네트워크 설정을 저장했습니다.", "success");
+      setNotice("공통 연결 설정을 저장했습니다. Git 확인에는 즉시 적용됩니다.", "success");
     } catch (error) {
       setNotice(error.message, "error");
     }
@@ -305,8 +316,6 @@
     elements["teams-tenant-id"].value = project?.teams.tenantId || "";
     elements["teams-password"].value = "";
     elements["teams-password-state"].textContent = project?.teams.passwordConfigured ? "(저장됨)" : "(미설정)";
-    elements["allowed-user-ids"].value = (project?.teams.allowedUserIds || []).join("\n");
-    elements["allowed-team-ids"].value = (project?.teams.allowedTeamIds || []).join("\n");
     elements["reading-instructions"].value = project?.readingGuide.instructions || "";
     elements["source-rows"].replaceChildren();
     elements["guide-rows"].replaceChildren();
@@ -317,6 +326,7 @@
     for (const entry of project?.readingGuide.entries || []) appendGuideRow(entry);
     syncProjectRequirements();
     updateProjectEndpointPreview();
+    updateReadingPromptPreview();
     elements["project-status"].textContent = "";
     elements["project-dialog"].showModal();
   }
@@ -346,7 +356,10 @@
   function appendSourceRow(source = {}) {
     const row = element("div", "repeating-row source-row");
     const name = input("name", source.name || "", { required: true, pattern: "[a-z0-9][a-z0-9._-]{0,63}" });
-    name.addEventListener("input", refreshSourceNames);
+    name.addEventListener("input", () => {
+      refreshSourceNames();
+      updateReadingPromptPreview();
+    });
     const role = document.createElement("select");
     role.name = "role";
     for (const [value, label] of [["policy", "정책"], ["backend", "백엔드"], ["frontend", "프론트엔드"]]) {
@@ -356,6 +369,7 @@
       role.append(option);
     }
     role.value = source.role || "policy";
+    role.addEventListener("change", updateReadingPromptPreview);
     const inspectButton = actionButton(
       "Git 확인",
       () => inspectSourceRow(row, inspectButton),
@@ -364,6 +378,7 @@
     const remove = actionButton("삭제", () => {
       row.remove();
       refreshSourceNames();
+      updateReadingPromptPreview();
     }, "danger-button row-remove");
     remove.setAttribute("aria-label", "Git 소스 삭제");
     const status = element("p", "source-status");
@@ -414,13 +429,33 @@
 
   function openSourcePicker(sourceName, data) {
     const entryPaths = new Set(data.entries.map(({ path }) => path));
-    const selected = new Set(
-      [...elements["guide-rows"].querySelectorAll(".guide-row")]
-        .filter((row) => row.querySelector('[name="source"]').value.trim() === sourceName)
-        .map((row) => row.querySelector('[name="path"]').value.trim())
-        .filter((path) => entryPaths.has(path)),
-    );
-    sourcePicker = { ...data, entryPaths, selected, sourceName };
+    const descriptions = new Map();
+    for (const row of elements["guide-rows"].querySelectorAll(".guide-row")) {
+      const entry = guideRowEntry(row);
+      if (entry.source === sourceName && entryPaths.has(entry.path)) {
+        descriptions.set(entry.path, { readWhen: entry.readWhen, note: entry.note });
+      }
+    }
+    const children = new Map();
+    for (const entry of data.entries) {
+      const parent = pathParent(entry.path);
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(entry);
+    }
+    for (const entries of children.values()) {
+      entries.sort((left, right) => (
+        (left.type === right.type ? 0 : left.type === "directory" ? -1 : 1)
+        || left.path.localeCompare(right.path)
+      ));
+    }
+    sourcePicker = {
+      ...data,
+      children,
+      descriptions,
+      entryPaths,
+      selected: new Set(descriptions.keys()),
+      sourceName,
+    };
     elements["source-picker-title"].textContent = `${sourceName} 읽을 파일·폴더 선택`;
     elements["source-path-filter"].value = "";
     renderSourcePaths();
@@ -432,31 +467,125 @@
     if (!sourcePicker) return;
     const query = elements["source-path-filter"].value.trim().toLowerCase();
     const matches = sourcePicker.entries.filter(({ path }) => path.toLowerCase().includes(query));
-    const visible = matches.slice(0, PATH_RENDER_LIMIT);
-    const options = visible.map((entry) => {
-      const label = element("label", "path-option");
-      const checkbox = document.createElement("input");
-      checkbox.type = "checkbox";
-      checkbox.checked = sourcePicker.selected.has(entry.path);
-      checkbox.addEventListener("change", () => {
-        if (checkbox.checked) sourcePicker.selected.add(entry.path);
-        else sourcePicker.selected.delete(entry.path);
-        updateSourcePickerMeta(matches.length);
-      });
-      const path = document.createElement("code");
-      path.textContent = entry.path;
-      const type = element("span", "path-type");
-      type.textContent = entry.type === "directory" ? "폴더" : "파일";
-      label.append(checkbox, path, type);
-      return label;
-    });
+    const allowed = query ? new Set() : null;
+    for (const entry of matches.slice(0, PATH_RENDER_LIMIT)) {
+      for (let path = entry.path; path !== null; path = pathParent(path)) allowed?.add(path);
+    }
+    const roots = (sourcePicker.children.get(null) || [])
+      .filter(({ path }) => !allowed || allowed.has(path))
+      .map((entry) => sourcePathNode(entry, allowed, Boolean(query)));
+    const options = roots;
     if (!options.length) {
       const empty = element("p", "empty-state");
       empty.textContent = "일치하는 경로가 없습니다.";
       options.push(empty);
     }
     elements["source-paths"].replaceChildren(...options);
+    elements["source-paths"].scrollTop = 0;
+    renderSourcePathNotes();
     updateSourcePickerMeta(matches.length);
+  }
+
+  function sourcePathNode(entry, allowed, expand) {
+    const row = element(entry.type === "directory" ? "summary" : "label", "path-option");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = sourcePicker.selected.has(entry.path);
+    checkbox.setAttribute("aria-label", `${entry.path} ${entry.type === "directory" ? "폴더" : "파일"}`);
+    checkbox.addEventListener("click", (event) => event.stopPropagation());
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) {
+        sourcePicker.selected.add(entry.path);
+        if (!sourcePicker.descriptions.has(entry.path)) {
+          sourcePicker.descriptions.set(entry.path, { readWhen: "", note: "" });
+        }
+      } else {
+        sourcePicker.selected.delete(entry.path);
+      }
+      renderSourcePathNotes();
+      updateSourcePickerMeta(sourceMatches().length);
+    });
+    const path = document.createElement("code");
+    path.textContent = expand ? entry.path : pathName(entry.path);
+    const type = element("span", "path-type");
+    type.textContent = entry.type === "directory" ? "폴더" : "파일";
+    row.append(checkbox, path, type);
+    if (entry.type !== "directory") return row;
+
+    const details = element("details", `path-tree-node${entry.path === "." ? " root" : ""}`);
+    let rendered = false;
+    const renderChildren = () => {
+      if (rendered) return;
+      rendered = true;
+      const container = element("div", "path-tree-children");
+      container.append(...(sourcePicker.children.get(entry.path) || [])
+        .filter(({ path: childPath }) => !allowed || allowed.has(childPath))
+        .map((child) => sourcePathNode(child, allowed, expand)));
+      details.append(container);
+    };
+    details.append(row);
+    details.addEventListener("toggle", () => {
+      if (details.open) renderChildren();
+    });
+    if (entry.path === "." || expand) {
+      details.open = true;
+      renderChildren();
+    }
+    return details;
+  }
+
+  function renderSourcePathNotes() {
+    if (!sourcePicker) return;
+    const rows = [...sourcePicker.selected].sort().map((path) => {
+      const values = sourcePicker.descriptions.get(path) || { readWhen: "", note: "" };
+      const row = element("div", "selected-path-note");
+      const name = document.createElement("code");
+      name.textContent = path;
+      const readWhen = input("readWhen", values.readWhen, {
+        placeholder: "예: 결제 정책 질문일 때",
+      });
+      const note = input("note", values.note, {
+        placeholder: "예: 결제·환불 정책 원문",
+      });
+      readWhen.setAttribute("aria-label", `${path} 참조 조건`);
+      note.setAttribute("aria-label", `${path} 내용 설명`);
+      const update = () => sourcePicker.descriptions.set(path, {
+        readWhen: readWhen.value,
+        note: note.value,
+      });
+      readWhen.addEventListener("input", update);
+      note.addEventListener("input", update);
+      row.append(
+        name,
+        field("참조 조건", "selected-path-field", readWhen),
+        field("내용 설명", "selected-path-field", note),
+      );
+      return row;
+    });
+    if (!rows.length) {
+      elements["source-path-notes"].replaceChildren();
+      return;
+    }
+    const heading = document.createElement("h3");
+    heading.textContent = "선택 경로 설명";
+    const hint = element("p", "field-hint");
+    hint.textContent = "선택 사항입니다. 참조 조건은 언제 볼지, 내용 설명은 무엇이 있는지 AI에 알려줍니다.";
+    elements["source-path-notes"].replaceChildren(heading, hint, ...rows);
+  }
+
+  function sourceMatches() {
+    const query = elements["source-path-filter"].value.trim().toLowerCase();
+    return sourcePicker.entries.filter(({ path }) => path.toLowerCase().includes(query));
+  }
+
+  function pathParent(path) {
+    if (path === ".") return null;
+    const separator = path.lastIndexOf("/");
+    return separator < 0 ? "." : path.slice(0, separator);
+  }
+
+  function pathName(path) {
+    return path === "." ? path : path.slice(path.lastIndexOf("/") + 1);
   }
 
   function updateSourcePickerMeta(matchCount) {
@@ -480,23 +609,30 @@
       if (source === sourcePicker.sourceName && sourcePicker.entryPaths.has(path)
         && !sourcePicker.selected.has(path)) row.remove();
     }
-    const existing = new Set(
-      [...elements["guide-rows"].querySelectorAll(".guide-row")].map((row) => JSON.stringify([
-        row.querySelector('[name="source"]').value.trim(),
-        row.querySelector('[name="path"]').value.trim(),
-      ])),
+    const existing = new Map(
+      [...elements["guide-rows"].querySelectorAll(".guide-row")]
+        .map((row) => [JSON.stringify([guideRowEntry(row).source, guideRowEntry(row).path]), row]),
     );
     for (const path of [...sourcePicker.selected].sort()) {
       const key = JSON.stringify([sourcePicker.sourceName, path]);
-      if (!existing.has(key)) appendGuideRow({ source: sourcePicker.sourceName, path });
+      const description = sourcePicker.descriptions.get(path) || { readWhen: "", note: "" };
+      const row = existing.get(key);
+      if (row) {
+        row.querySelector('[name="readWhen"]').value = description.readWhen;
+        row.querySelector('[name="note"]').value = description.note;
+      } else {
+        appendGuideRow({ source: sourcePicker.sourceName, path, ...description });
+      }
     }
     closeSourcePicker();
+    updateReadingPromptPreview();
   }
 
   function closeSourcePicker() {
     sourcePicker = null;
     elements["source-path-filter"].value = "";
     elements["source-paths"].replaceChildren();
+    elements["source-path-notes"].replaceChildren();
     if (elements["source-picker-dialog"].open) elements["source-picker-dialog"].close();
   }
 
@@ -504,16 +640,82 @@
     const row = element("div", "repeating-row guide-row");
     const source = input("source", entry.source || "", { required: true });
     source.setAttribute("list", "source-names");
-    const remove = actionButton("삭제", () => row.remove(), "danger-button row-remove");
+    const path = input("path", entry.path || "", { required: true });
+    const readWhen = input("readWhen", entry.readWhen || "");
+    const note = input("note", entry.note || "");
+    for (const field of [source, path, readWhen, note]) {
+      field.addEventListener("input", updateReadingPromptPreview);
+    }
+    const remove = actionButton("삭제", () => {
+      row.remove();
+      updateReadingPromptPreview();
+    }, "danger-button row-remove");
     remove.setAttribute("aria-label", "읽기 경로 삭제");
     row.append(
       field("소스", "guide-source", source),
-      field("폴더 또는 파일 경로", "guide-path", input("path", entry.path || "", { required: true })),
-      field("언제 읽나", "guide-read-when", input("readWhen", entry.readWhen || "")),
-      field("메모", "guide-note", input("note", entry.note || "")),
+      field("폴더 또는 파일 경로", "guide-path", path),
+      field("언제 읽나", "guide-read-when", readWhen),
+      field("메모", "guide-note", note),
       remove,
     );
     elements["guide-rows"].append(row);
+    updateReadingPromptPreview();
+  }
+
+  function guideRowEntry(row) {
+    return {
+      source: row.querySelector('[name="source"]').value.trim(),
+      path: row.querySelector('[name="path"]').value.trim(),
+      readWhen: row.querySelector('[name="readWhen"]').value.trim(),
+      note: row.querySelector('[name="note"]').value.trim(),
+    };
+  }
+
+  function updateReadingPromptPreview() {
+    const sources = [...elements["source-rows"].querySelectorAll(".source-row")].map((row) => ({
+      name: row.querySelector('[name="name"]').value.trim(),
+      role: row.querySelector('[name="role"]').value,
+    })).filter(({ name }) => name);
+    const roles = new Map(sources.map(({ name, role }) => [name, role]));
+    const repositories = sources.filter(({ name }) => name !== "policy")
+      .sort(({ name: left }, { name: right }) => left.localeCompare(right))
+      .map(({ name }) => `- repositories/${name}: <질문 시 동기화된 commit>`);
+    const entries = [...elements["guide-rows"].querySelectorAll(".guide-row")]
+      .map(guideRowEntry)
+      .filter(({ source, path }) => source && path)
+      .flatMap((entry) => {
+        const prefix = entry.source === "policy" ? "policy" : `repositories/${entry.source}`;
+        const workspacePath = entry.path === "." ? prefix : `${prefix}/${entry.path}`;
+        return [
+          `- [${roles.get(entry.source) || "역할 미지정"}] ${workspacePath}`,
+          `  - 읽는 조건: ${entry.readWhen || "관련 질문"}`,
+          `  - 메모: ${entry.note || "없음"}`,
+        ];
+      });
+    elements["reading-prompt-preview"].textContent = [
+      "자료 기준 commit:",
+      "- policy: <질문 시 동기화된 commit>",
+      ...repositories,
+      "",
+      "관리자 탐색 인덱스:",
+      `- 공통 지침: ${elements["reading-instructions"].value.trim() || "없음"}`,
+      ...entries,
+      "- 이 인덱스는 탐색 우선순위이며, 답변 근거는 실제 파일 내용으로 확인한다.",
+      "",
+      "질문:",
+      "<사용자 질문>",
+    ].join("\n");
+  }
+
+  async function copyReadingPrompt() {
+    try {
+      await navigator.clipboard.writeText(elements["reading-prompt-preview"].textContent);
+      elements["project-status"].textContent = "프롬프트를 복사했습니다.";
+      elements["project-status"].className = "notice success";
+    } catch {
+      elements["project-status"].textContent = "미리보기에서 직접 선택해 복사하세요.";
+      elements["project-status"].className = "notice error";
+    }
   }
 
   function refreshSourceNames() {
@@ -539,8 +741,6 @@
         appId: elements["teams-app-id"].value.trim(),
         password: elements["teams-password"].value.trim(),
         tenantId: elements["teams-tenant-id"].value.trim(),
-        allowedUserIds: splitList(elements["allowed-user-ids"].value),
-        allowedTeamIds: splitList(elements["allowed-team-ids"].value),
       },
       sources: [...elements["source-rows"].querySelectorAll(".source-row")].map((row) => ({
         name: row.querySelector('[name="name"]').value.trim(),
@@ -635,6 +835,8 @@
       const summary = document.createElement("p");
       summary.textContent = `대화 ${account.conversationCount}개`;
       const actions = element("div", "account-actions");
+      const projectBound = settings.projects.some(({ codexAccountId }) => codexAccountId === account.id);
+      const loginActive = ["starting", "pending", "verifying"].includes(account.login?.status);
       if (account.status === "reauth_required" && !account.isBound) {
         actions.append(actionButton("로그인 재시도", () => startLogin(account.id)));
       }
@@ -644,6 +846,18 @@
       }
       if (account.status === "draining") {
         actions.append(actionButton("배정 재개", () => changeStatus(account.id, "ready"), "quiet-button"));
+      }
+      if (!account.isDefault && !account.isBound && !projectBound && !loginActive) {
+        actions.append(actionButton("연결 삭제", () => deleteAccount(account), "danger-button"));
+      } else if (!account.isDefault) {
+        const reason = document.createElement("small");
+        reason.className = "account-restriction";
+        reason.textContent = account.isBound
+          ? "대화 기록이 있어 삭제할 수 없습니다."
+          : projectBound
+            ? "프로젝트에 배정되어 삭제할 수 없습니다."
+            : loginActive ? "로그인 중에는 삭제할 수 없습니다." : "";
+        if (reason.textContent) actions.append(reason);
       }
       card.append(header, summary, actions);
       return card;
@@ -765,6 +979,13 @@
     }, "계정 상태를 변경했습니다.");
   }
 
+  async function deleteAccount(account) {
+    if (!window.confirm(`'${account.id}' Codex 연결과 로컬 인증 정보를 삭제할까요?`)) return;
+    await mutateAccount(`/api/admin/accounts/${encodeURIComponent(account.id)}`, {
+      method: "DELETE",
+    }, "Codex 계정 연결을 삭제했습니다.");
+  }
+
   async function mutateAccount(path, options, message) {
     try {
       await api(path, options);
@@ -810,6 +1031,21 @@
     elements["page-state"].textContent = `${currentPage} / ${pageCount}`;
     elements["previous-page"].disabled = conversationCursorHistory.length === 0;
     elements["next-page"].disabled = conversationNextCursor === null;
+    scheduleConversationPoll();
+  }
+
+  function scheduleConversationPoll() {
+    clearTimeout(conversationPollTimer);
+    conversationPollTimer = !elements.dashboard.hidden
+      ? setTimeout(async () => {
+        conversationPollTimer = null;
+        try {
+          await loadConversations();
+        } catch {
+          scheduleConversationPoll();
+        }
+      }, 30_000)
+      : null;
   }
 
   async function changePage(direction) {
@@ -892,8 +1128,16 @@
       statusBadges(statusBadge(turn.status), turn.deliveryStatus && deliveryBadge(turn.deliveryStatus)),
       date,
     );
-    card.append(header, textBlock("질문", turn.question));
-    if (turn.answer) card.append(textBlock("답변", turn.answer));
+    card.append(
+      header,
+      textBlock("Teams 질문", turn.question),
+      textBlock(
+        "Codex 프롬프트",
+        turn.codexPrompt || "Codex 실행 전에 종료되어 저장된 프롬프트가 없습니다.",
+      ),
+    );
+    if (turn.answer) card.append(textBlock("최종 답변", turn.answer));
+    if (turn.evidence) card.append(textBlock("근거", turn.evidence));
     return card;
   }
 
@@ -952,6 +1196,9 @@
       reauth_required: "로그인 필요",
       disabled: "비활성",
       pending: "처리 중",
+      queued: "대기 중",
+      processing: "실행 중",
+      interrupted: "중단됨",
       succeeded: "성공",
       failed: "실패",
     };

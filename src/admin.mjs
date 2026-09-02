@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeCodexAccountId } from "./accounts.mjs";
@@ -115,9 +115,10 @@ function createAdminRequestHandler({
   runtimeStatus = () => ({}),
   allowedHosts = [],
   assetDirectory = ASSET_DIRECTORY,
+  removeAccountHome,
 }) {
   if (!sessions?.listAccounts || !sessions?.listConversations || !sessions?.getConversation
-    || !sessions?.setAccountStatus || !sessions?.setDefaultAccount) {
+    || !sessions?.setAccountStatus || !sessions?.setDefaultAccount || !sessions?.deleteAccount) {
     throw new TypeError("admin sessions are required");
   }
   if (!logins?.start || !logins?.get || !logins?.cancel) {
@@ -137,6 +138,9 @@ function createAdminRequestHandler({
     ["/admin/", ["admin.html", "text/html; charset=utf-8"]],
     ["/admin/admin.css", ["admin.css", "text/css; charset=utf-8"]],
     ["/admin/admin.js", ["admin.js", "text/javascript; charset=utf-8"]],
+    ["/admin/conversations", ["conversations.html", "text/html; charset=utf-8"]],
+    ["/admin/conversations/", ["conversations.html", "text/html; charset=utf-8"]],
+    ["/admin/conversations.js", ["conversations.js", "text/javascript; charset=utf-8"]],
   ]);
 
   return async function adminRequestHandler(request, response) {
@@ -288,6 +292,24 @@ function createAdminRequestHandler({
         await sessions.setAccountStatus(accountId, body.status);
         return sendJson(response, 200, { ok: true, data: await sessions.listAccounts() });
       }
+      if (request.method === "DELETE" && accountMatch) {
+        requireMutation(request, host);
+        const accountId = accountIdFromPath(accountMatch[1]);
+        const account = await existingAccount(sessions, accountId);
+        if (account.isDefault) throw new AdminRequestError(409, "기본 계정은 삭제할 수 없습니다.");
+        if (account.isBound) throw new AdminRequestError(409, "대화가 있는 계정은 삭제할 수 없습니다.");
+        const currentSettings = await settings.get();
+        if (currentSettings.projects.some(({ codexAccountId }) => codexAccountId === accountId)) {
+          throw new AdminRequestError(409, "프로젝트에 배정된 계정은 삭제할 수 없습니다.");
+        }
+        const login = logins.get(accountId);
+        if (login && ["starting", "pending", "verifying"].includes(login.status)) {
+          throw new AdminRequestError(409, "로그인 진행 중인 계정은 삭제할 수 없습니다.");
+        }
+        await sessions.deleteAccount(accountId);
+        await removeAccountHome?.(accountId);
+        return sendJson(response, 200, { ok: true, data: await sessions.listAccounts() });
+      }
 
       return sendJson(response, 404, { ok: false, error: "not found" });
     } catch (error) {
@@ -335,7 +357,13 @@ async function startAdminServer({
     if (inspectionActive) throw new RepositorySyncError("REPOSITORY_INSPECTION_BUSY");
     inspectionActive = true;
     try {
-      return await inspectRepository({ dataDirectory, url, branch });
+      const current = await settings.get({ secrets: true });
+      return await inspectRepository({
+        dataDirectory,
+        gitToken: current.network.gitToken,
+        url,
+        branch,
+      });
     } finally {
       inspectionActive = false;
     }
@@ -348,6 +376,10 @@ async function startAdminServer({
     token: config.token,
     verifyAccount,
     runtimeStatus,
+    removeAccountHome: async (accountId) => {
+      const accountHome = accountEnvironment(accountId)?.CODEX_HOME;
+      if (accountHome) await rm(accountHome, { recursive: true, force: true });
+    },
     allowedHosts: config.allowedHosts,
   }));
   await listen(server, config.port, config.host);
@@ -408,12 +440,22 @@ function conversationPagination(url) {
   const limit = pageLimit(url);
   const beforeUpdatedAt = url.searchParams.get("beforeUpdatedAt");
   const beforeKey = url.searchParams.get("beforeKey");
+  const service = scopeFilter(url.searchParams.get("service"));
+  const env = scopeFilter(url.searchParams.get("env"));
   if ((beforeUpdatedAt === null) !== (beforeKey === null)
     || (beforeUpdatedAt !== null && (!Number.isFinite(Date.parse(beforeUpdatedAt))
       || beforeUpdatedAt.length > 64 || !/^[a-f0-9]{64}$/.test(beforeKey)))) {
     throw new AdminRequestError(400, "invalid pagination");
   }
-  return { limit, beforeUpdatedAt, beforeKey };
+  return { limit, beforeUpdatedAt, beforeKey, service, env };
+}
+
+function scopeFilter(value) {
+  if (value === null || value === "") return null;
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(value)) {
+    throw new AdminRequestError(400, "invalid conversation filter");
+  }
+  return value;
 }
 
 function turnPagination(url) {

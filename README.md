@@ -16,7 +16,7 @@
 - Codex SDK thread ID를 대화별로 저장하고 다음 질문에서 재개한다. 프로세스가 계속 살아 있어야 하는 구조로 만들지 않는다.
 - Codex는 clone을 읽기만 한다. 정책 변경, commit, push, 코드 수정은 지원하지 않는다.
 - 저장소 commit이 하나라도 바뀌면 기존 thread를 폐기하고 새 thread를 시작한다.
-- 회사 공통 프로세스 안에서 프로젝트마다 Teams 앱·허용 대상·Git source·읽기 가이드를 분리한다.
+- 회사 공통 프로세스 안에서 프로젝트마다 Teams 앱·Git source·읽기 가이드를 분리한다.
 - 운영 설정과 secret은 `DATA_DIR/settings.json`, 대화와 실행 상태는 SQLite에 따로 저장한다.
 - 단일 프로세스와 로컬 SQLite를 사용한다. 여러 replica가 필요할 때만 PostgreSQL로 바꾼다.
 
@@ -61,7 +61,7 @@ policy-bot/
 └── package.json
 ```
 
-Teams 연결은 `@microsoft/teams.apps` 2.0.14를 사용한다. 활성 프로젝트마다 별도 Teams 앱 자격 증명과 `/api/messages/<project-name>` endpoint를 만들고 HTTP adapter 하나를 공유한다. 모든 프로젝트는 회사 공통 ngrok domain과 tunnel 하나를 사용한다. 각 봇은 single-tenant, 사용자·팀 allowlist, DM과 명시적 bot mention, 영속 중복 제거, 처리 중 3건 상한을 적용한다. webhook에는 먼저 typing을 반환하고 답변은 proactive message로 전송한다.
+Teams 연결은 `@microsoft/teams.apps` 2.0.14를 사용한다. 활성 프로젝트마다 별도 Teams 앱 자격 증명과 `/api/messages/<project-name>` endpoint를 만들고 HTTP adapter 하나를 공유한다. 모든 프로젝트는 회사 공통 ngrok domain과 tunnel 하나를 사용한다. 각 봇은 single-tenant, 조직 전체 사용자, DM과 명시적 bot mention, 영속 중복 제거, 프로젝트별 5개 병렬·50개 대기 batch를 적용한다. webhook에는 먼저 작업 시작 메시지를 보내고, 완료 후 같은 메시지를 수정한다.
 
 ## Teams 실행과 최초 설정
 
@@ -78,16 +78,20 @@ npm run start:teams
 
 1. 회사 공통 ngrok domain과 authtoken을 저장한다.
 2. Codex 계정에서 새 ID로 device login을 완료한다.
-3. URL-safe 프로젝트명과 이 봇 전용 Codex 계정을 선택하고 Teams Application(client) ID·client secret 값·Tenant ID, 사용자·Team allowlist를 입력한다.
+3. URL-safe 프로젝트명과 이 봇 전용 Codex 계정을 선택하고 Teams Application(client) ID·client secret 값·Tenant ID를 입력한다.
 4. 정책·backend·frontend Git source를 필요한 개수만큼 추가한다.
 5. 각 source의 `Git 확인`을 눌러 tracked 파일·폴더를 다중 선택하고 읽는 조건·메모를 적는다.
 6. 프로젝트를 저장하고 프로세스를 재시작한 뒤 표시된 endpoint를 해당 Teams 앱에 등록한다.
 
-프로젝트명은 소문자 영문·숫자·하이픈만 허용하며 그대로 `/api/messages/<프로젝트명>`에 연결된다. 생성 후에는 바꿀 수 없다. 활성 프로젝트는 Teams 자격 증명 세 값, allowlist 하나 이상, 이름이 `policy`이고 역할이 `policy`인 source, 코드 source 하나 이상이 필요하다. 프로젝트명, Teams app ID, endpoint와 활성 `service/env` scope는 중복될 수 없다. 변경값은 재시작 후 적용된다.
+프로젝트명은 소문자 영문·숫자·하이픈만 허용하며 그대로 `/api/messages/<프로젝트명>`에 연결된다. 생성 후에는 바꿀 수 없다. 활성 프로젝트는 Teams 자격 증명 세 값, 이름이 `policy`이고 역할이 `policy`인 source, 코드 source 하나 이상이 필요하다. 프로젝트명, Teams app ID, endpoint와 활성 `service/env` scope는 중복될 수 없다. 변경값은 재시작 후 적용된다.
 
 설정과 secret은 mode `0600`의 `DATA_DIR/settings.json`에 저장되며 관리자 조회 API는 secret을 반환하지 않는다. 기존 `PROJECTS_FILE`과 Teams 환경변수는 설정 파일이 아직 없을 때만 한 번 가져온다. `config/projects.example.json`은 이 이전 경로와 localhost REST 개발용 예시다.
 
 `NGROK_DOMAIN`은 Teams endpoint 표시에 사용한다. `NGROK_AUTHTOKEN`도 저장하지만 현재 앱이 ngrok tunnel을 자동 시작하지는 않는다. ngrok은 외부 프로세스나 별도 컨테이너로 실행해야 한다. 상세 계약은 [프로젝트별 관리자 설정](docs/project-settings.md)을 따른다.
+
+대화 기록은 운영실 하단 목록 또는 `/admin/conversations` 전용 화면에서 프로젝트별로 필터링해 Teams 질문·실제 Codex 프롬프트·최종 답변과 처리·전달 상태를 확인한다.
+
+Teams 질문은 기본적으로 정책서만 참조한다. 질문 앞에 `-f`를 붙이면 정책서와 모든 frontend source를, `-b`를 붙이면 정책서와 모든 backend source를 참조한다. `-f -b`와 `-b -f`는 같은 범위다. `-c <40/64자리 SHA>`는 정책 저장소의 특정 커밋을 기준으로 검토하며, 질문을 생략하면 변경 요약으로 처리한다. `-c`는 `-f`·`-b`와 조합할 수 있다. `--help`는 Codex를 실행하지 않고 사용법을 즉시 반환한다. 예약어는 Teams에서만 적용하며, 플래그를 뺀 질문 본문과 실제 전체 Codex prompt는 대화 기록에 따로 저장한다.
 
 관리자 토큰은 선택 사항이다. 비워두면 허용된 Host의 누구나 프로젝트·계정·대화 원문을 관리할 수 있다. 기본은 loopback만 허용한다. 내부망에 공개할 때는 `POLICY_BOT_ADMIN_HOST=0.0.0.0`, `POLICY_BOT_ADMIN_ALLOWED_HOSTS`, Compose의 `POLICY_BOT_ADMIN_BIND_ADDRESS`를 명시한다. 인증이 필요하면 32바이트 이상 token을 설정한다.
 
@@ -108,9 +112,9 @@ env HOME="$codex_root" CODEX_HOME="$codex_root" CODEX_SQLITE_HOME="$codex_root" 
 
 `POLICY_BOT_CODEX_ACCOUNT_ID`는 새 SQLite의 최초 기본 계정만 정하며 localhost REST와 기존 설정 이전에 사용한다. Teams 봇은 관리자 화면에서 프로젝트에 선택한 계정만 사용하고 다른 계정으로 자동 전환하지 않는다. 프로젝트 계정 변경 후 기존 Teams 대화는 계정 불일치로 실패하므로 새 대화를 시작한다.
 
-첫 질문에서 `data/scopes/<scope-hash>` 아래 source를 clone한다. 이후 질문은 모든 `fetch`와 `pull --ff-only`가 성공한 commit basis로만 답한다. 선택 경로는 Codex 탐색 우선순위이지 접근 제한은 아니다. Codex는 해당 프로젝트의 clone 전체를 읽을 수 있다. 선택 경로 또는 지침이 바뀌면 context hash가 바뀌어 새 thread를 시작한다.
+프로젝트가 유휴 상태일 때 첫 질문에서 `data/scopes/<scope-hash>` 아래 source를 한 번 동기화해 batch commit을 고정한다. 같은 batch의 최대 5개 Codex turn은 이 commit을 함께 읽고, 다음 batch가 시작될 때만 다시 `fetch`와 원격 추적 ref의 `merge --ff-only`를 수행한다. scope hash에는 source URL·branch identity도 포함되므로 관리자에서 Git source를 바꾸면 새 scope를 자동 사용한다. 선택 경로는 Codex 탐색 우선순위이지 접근 제한은 아니다. Codex는 해당 프로젝트의 clone 전체를 읽을 수 있다. 선택 경로 또는 지침이 바뀌면 context hash가 바뀌어 새 thread를 시작한다.
 
-계정·대화·질문·답변·실행·Teams 전달 상태는 SQLite schema v4의 `data/sessions.sqlite`에 저장된다. Teams event key에는 프로젝트명, tenant, conversation, activity ID가 포함되며 이전 key도 중복 판정에 사용한다. Teams 전송 성공 후 상태 저장 전에 중단되면 `pending`이 남고 자동 재전송하지 않는다.
+계정·대화·질문·실제 Codex 프롬프트·답변·근거·실행·Teams 전달 상태는 SQLite schema v8의 `data/sessions.sqlite`에 저장된다. 실행은 `queued → processing → succeeded/failed`로 기록하며 재시작으로 회수된 작업은 `interrupted`로 남긴다. Teams event에는 작업 시작 메시지 activity ID도 저장한다. Teams event key에는 프로젝트명, tenant, conversation, activity ID가 포함되며 이전 key도 중복 판정에 사용한다. Teams 전송 성공 후 상태 저장 전에 중단되면 `pending`이 남고 자동 재전송하지 않는다.
 
 `SIGTERM`·`SIGINT`를 받으면 health가 503으로 바뀌고 새 질문을 중단한다. 진행 중 Git·Codex·device login 작업을 abort한 뒤 Teams와 관리자 listener를 종료한다.
 
@@ -133,7 +137,7 @@ curl -X POST http://127.0.0.1:5050/api/chat \
 
 ## 배포 상태
 
-현재 배포 금지다. macOS에서는 실제 Codex sandbox preflight가 통과했지만 Docker/Linux의 bubblewrap·user namespace 동작과 image build를 검증하지 못했다. private Git 인증과 Codex 로그인 자동 bootstrap은 완료되지 않았다. 실제 private 저장소, Codex, Teams 요청 서명·응답을 잇는 E2E는 실행하지 않았다.
+현재 배포 금지다. macOS에서는 실제 Codex sandbox preflight가 통과했지만 Docker/Linux의 bubblewrap·user namespace 동작과 image build를 검증하지 못했다. Git 토큰 인증은 구현했지만 실제 private 저장소 E2E와 Codex 로그인 자동 bootstrap은 완료되지 않았다. 실제 private 저장소, Codex, Teams 요청 서명·응답을 잇는 E2E는 실행하지 않았다.
 
 `compose.yml`은 비-root, read-only root filesystem, capability 제거, 별도 data·Codex volume, localhost port, health check, 130초 종료 유예를 정의한다. 현재는 다음 정적 검증까지만 허용한다.
 
