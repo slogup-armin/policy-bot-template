@@ -331,8 +331,16 @@ dialog::backdrop { background: rgb(16 25 21 / 52%); backdrop-filter: blur(3px); 
 .turn { border: 1px solid var(--line); border-radius: 0.9rem; padding: 1rem; }
 .turn header { display: flex; justify-content: space-between; gap: 1rem; align-items: center; margin-bottom: 0.8rem; }
 .turn time { color: var(--muted); font-size: 0.78rem; }
-.turn h3 { margin: 0.8rem 0 0.3rem; font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-.turn pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.55; }
+.turn-section { margin-top: 0.7rem; border: 1px solid var(--line); border-radius: 0.75rem; padding: 0.8rem 0.9rem; background: #fbfcfb; }
+.turn-section h3 { margin: 0 0 0.45rem; color: var(--accent); font-size: 0.78rem; letter-spacing: 0.04em; }
+.turn-section pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.55; }
+.turn-prompt { padding: 0; overflow: hidden; background: var(--paper); }
+.turn-prompt > summary { cursor: pointer; list-style: none; padding: 0.8rem 0.9rem; color: var(--muted); font-size: 0.78rem; font-weight: 800; letter-spacing: 0.04em; }
+.turn-prompt > summary::-webkit-details-marker { display: none; }
+.turn-prompt > summary::after { content: "+"; float: right; color: var(--muted); font-size: 1.1rem; font-weight: 500; line-height: 1; }
+.turn-prompt[open] > summary { border-bottom: 1px solid var(--line); }
+.turn-prompt[open] > summary::after { content: "−"; }
+.turn-prompt > pre { max-height: 25rem; overflow: auto; padding: 0.8rem 0.9rem; }
 
 .conversation-filter { display: flex; align-items: end; gap: 0.8rem; margin-bottom: 1rem; }
 .conversation-filter label { min-width: min(22rem, 100%); margin: 0; }

@@ -271,13 +271,14 @@
 
   function renderConversation(conversation) {
     const project = projectFor(conversation);
-    elements["detail-title"].textContent = conversation.conversationId;
+    elements["detail-title"].textContent = `대화 ${conversation.turnCount}회 · ${shortConversationId(conversation.conversationId)}`;
     elements["detail-status"].replaceChildren(statusBadge(conversation.latestStatus || "pending"),
       conversation.latestDeliveryStatus && deliveryBadge(conversation.latestDeliveryStatus));
     const pairs = [
       ["프로젝트", project?.id || "확인 불가"],
       ["범위", `${conversation.service} / ${conversation.env}`],
       ["고정 계정", conversation.accountId],
+      ["Teams 대화 ID", conversation.conversationId],
       ["대화 키", conversation.key],
       ["수정", formatDate(conversation.updatedAt)],
     ];
@@ -320,8 +321,7 @@
     card.append(
       header,
       textBlock("Teams 질문", turn.question),
-      textBlock(
-        "Codex 프롬프트",
+      promptBlock(
         turn.codexPrompt || "Codex 실행 전에 종료되어 저장된 프롬프트가 없습니다.",
       ),
     );
@@ -391,12 +391,24 @@
   }
 
   function textBlock(title, text) {
-    const wrapper = document.createElement("div");
+    const wrapper = document.createElement("section");
+    wrapper.className = "turn-section";
     const heading = document.createElement("h3");
     heading.textContent = title;
     const content = document.createElement("pre");
     content.textContent = text;
     wrapper.append(heading, content);
+    return wrapper;
+  }
+
+  function promptBlock(text) {
+    const wrapper = document.createElement("details");
+    wrapper.className = "turn-section turn-prompt";
+    const summary = document.createElement("summary");
+    summary.textContent = "Codex 프롬프트";
+    const content = document.createElement("pre");
+    content.textContent = text;
+    wrapper.append(summary, content);
     return wrapper;
   }
 
@@ -418,7 +430,7 @@
   }
 
   function shortConversationId(value) {
-    return value.length > 34 ? `${value.slice(0, 16)}…${value.slice(-14)}` : value;
+    return value.length > 22 ? `${value.slice(0, 10)}…${value.slice(-8)}` : value;
   }
 
   void unlock(authGeneration);
