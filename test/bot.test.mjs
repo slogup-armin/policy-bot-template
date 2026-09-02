@@ -129,8 +129,19 @@ test("Codex 근거 section은 Teams 답변과 관리자 기록으로 분리한�
   const root = await temporaryDirectory();
   const filePath = join(root, "sessions.sqlite");
   const sessions = createSessionStore({ filePath });
+  const codex = fakeCodex({
+    finalResponse: JSON.stringify({
+      answer: "답변 본문",
+      evidence: [{
+        source: "policy",
+        path: "repositories/policy/README.md",
+        ref: "1234567",
+        summary: "정책 근거",
+      }],
+    }),
+  });
   const qa = createCodexQa({
-    codex: fakeCodex({ finalResponse: "답변 본문\n근거: repositories/policy/README.md, 1234567" }),
+    codex,
     repositories: fakeRepositories(root),
     sessions,
   });
@@ -143,14 +154,46 @@ test("Codex 근거 section은 Teams 답변과 관리자 기록으로 분리한�
   });
 
   assert.equal(result.answer, "답변 본문");
-  assert.equal(result.evidence, "repositories/policy/README.md, 1234567");
+  assert.equal(
+    result.evidence,
+    "- policy: repositories/policy/README.md (1234567)\n  정책 근거",
+  );
   const conversation = await sessions.getConversation(sessionKey({
     service: SERVICE,
     env: ENV,
     conversationId: "evidence",
   }));
   assert.equal(conversation.turns.items[0].answer, "답변 본문");
-  assert.equal(conversation.turns.items[0].evidence, "repositories/policy/README.md, 1234567");
+  assert.equal(
+    conversation.turns.items[0].evidence,
+    "- policy: repositories/policy/README.md (1234567)\n  정책 근거",
+  );
+  assert.deepEqual(codex.runOptions[0].outputSchema.required, ["answer", "evidence"]);
+});
+
+test("Codex 구조화 응답이 아니면 turn을 실패 처리한다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  const qa = createCodexQa({
+    codex: fakeCodex({ finalResponse: "답변 본문" }),
+    repositories: fakeRepositories(root),
+    sessions,
+  });
+
+  await assert.rejects(qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "invalid-structured-response",
+    message: "질문",
+  }), /invalid structured response/);
+
+  const conversation = await sessions.getConversation(sessionKey({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "invalid-structured-response",
+  }));
+  assert.equal(conversation.turns.items[0].status, "failed");
+  assert.equal(conversation.turns.items[0].answer, null);
 });
 
 test("기존 답변의 근거도 관리자 기록에서 분리해 보여준다", async () => {
@@ -338,7 +381,10 @@ test("프로젝트 batch는 Git을 한 번 동기화하고 최대 5개를 병렬
           return new Promise((resolve) => {
             resolvers.push(() => {
               active -= 1;
-              resolve({ finalResponse: "답변", usage: null });
+              resolve({
+                finalResponse: JSON.stringify({ answer: "답변", evidence: [] }),
+                usage: null,
+              });
             });
           });
         },
@@ -1386,9 +1432,10 @@ function fakeCodex({
   missingThreadId = null,
   waitForAbort = false,
   waitForRelease = false,
-  finalResponse = "답변",
+  finalResponse = JSON.stringify({ answer: "답변", evidence: [] }),
 } = {}) {
   const calls = [];
+  const runOptions = [];
   let release;
   let markStarted;
   const started = new Promise((resolve) => { markStarted = resolve; });
@@ -1397,9 +1444,11 @@ function fakeCodex({
 
   function thread(id) {
     const value = { id };
-    value.run = async (message, { signal } = {}) => {
+    value.run = async (message, options = {}) => {
+      const { signal } = options;
       value.id ||= `thread-${nextId++}`;
       calls.push({ type: "run", id: value.id, message });
+      runOptions.push(options);
       markStarted();
       if (value.id === missingThreadId) throw new Error(`thread ${value.id} not found`);
       if (waitForAbort) {
@@ -1419,6 +1468,7 @@ function fakeCodex({
 
   return {
     calls,
+    runOptions,
     started,
     release,
     startThread(options) {

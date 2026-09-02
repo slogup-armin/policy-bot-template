@@ -577,7 +577,10 @@ function fakeCodex() {
       id,
       async run(message) {
         calls.push({ type: "run", id, message });
-        return { finalResponse: "답변", usage: null };
+        return {
+          finalResponse: JSON.stringify({ answer: "답변", evidence: [] }),
+          usage: null,
+        };
       },
     };
   }
