@@ -7,12 +7,13 @@
 
 프로젝트와 회사 공통 네트워크 값은 관리자 웹에서 입력하고 `DATA_DIR/settings.json`에 저장한다.
 
-- 회사 공통: ngrok domain, ngrok authtoken
+- 회사 공통: 공개 endpoint 도메인, 선택적 터널 토큰
 - 프로젝트: 이름·활성 상태, Teams app ID·Tenant ID·client secret 값
 - source: 이름, `policy/backend/frontend` 역할, Git URL, branch
-- 읽기 가이드: 공통 지침, source별 파일·폴더 경로, 읽는 조건, 메모
+- 봇 지침: 공통·프로젝트별 `--help`, 선택적 추가 지침, 명령 조합별 최종 프롬프트 미리보기
+- 읽기 가이드: source별 파일·폴더 경로, 읽는 조건, 메모
 
-`settings.json`은 mode `0600`이지만 암호화 파일은 아니다. Teams client secret과 ngrok authtoken이 있으므로 secret volume에 두고 안전하게 백업한다. 설정 조회는 secret 원문을 반환하지 않는다. 변경 후에는 프로세스를 재시작한다.
+`settings.json`은 mode `0600`이지만 암호화 파일은 아니다. Teams client secret과 선택적 터널 토큰이 있으므로 secret volume에 두고 안전하게 백업한다. 설정 조회는 secret 원문을 반환하지 않는다. 기존 프로젝트의 Git source·scope·읽기 가이드·Codex 계정과 공통 Git/공개 endpoint 값은 저장 즉시 다음 질문부터 hot reload된다. Teams 자격증명·Tenant·endpoint와 프로젝트 추가/삭제·활성화 변경 후에는 프로세스를 재시작한다. `봇 지침`의 공통·프로젝트별 도움말과 선택적 추가 지침은 저장 즉시 다음 질문부터 적용된다.
 
 환경 변수나 외부 secret store에는 다음 값을 둔다.
 
@@ -27,7 +28,7 @@ Git URL에 credential을 포함하지 않는다. 운영 원격은 HTTPS 또는 S
 
 `config/projects.example.json`과 기존 Teams 환경변수는 최초 `settings.json` 생성 시의 이전 호환 또는 localhost REST 개발에만 사용한다. 기존 파일이 생긴 뒤 환경변수 변경으로 운영 설정을 덮어쓰지 않는다.
 
-ngrok domain은 화면의 Teams endpoint 계산에 사용한다. authtoken은 저장만 하며 Policy Bot이 tunnel을 자동 시작하지 않는다. 외부 ngrok 프로세스나 sidecar를 별도로 운영한다.
+공개 endpoint 도메인은 화면의 Teams endpoint 계산에 사용한다. 터널 토큰은 저장만 하며 Policy Bot이 ingress를 자동 시작하지 않는다. 외부 터널 서비스·reverse proxy·sidecar를 별도로 운영한다.
 
 현재 REST 로컬 실행은 기존 Codex CLI ChatGPT 로그인을 사용한다. Bot의 `.env`에 OpenAI API key를 만들지 않는다. Teams 실행은 보호된 전용 `CODEX_HOME` root를 요구하고 개인 Codex 홈을 거부한다. runtime wrapper는 `codex exec --ignore-user-config`와 file credential store를 강제하고, 대화에 고정된 계정의 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`만 사용한다.
 
@@ -65,7 +66,7 @@ openssl rand -hex 32
 - `ready/draining`과 기본 계정 변경
 - Teams conversation ID, 질문·실제 Codex 프롬프트·답변 원문 조회
 
-기본 계정 지정과 `draining` 계정의 배정 재개 직전에 로그인·sandbox를 다시 검사하며 실패하면 상태를 바꾸지 않는다. 운영 공유 전 SSO와 관리·열람 역할을 분리한다.
+기본 계정 지정과 `draining` 계정의 배정 재개 직전에 계정 상태를 다시 검사하며 실패하면 상태를 바꾸지 않는다. 운영 공유 전 SSO와 관리·열람 역할을 분리한다.
 
 ## 시작 절차
 
@@ -73,7 +74,7 @@ openssl rand -hex 32
 2. URL-safe 프로젝트명·Teams app ID·endpoint·활성 scope 중복과 필수 Teams·Git 값을 검증한다.
 3. 데이터 디렉터리와 세션 파일을 열어 기본 계정과 기존 계정 고정을 읽는다.
 4. 관리자 listener를 항상 시작한다.
-5. 활성 프로젝트가 있으면 각 프로젝트에 지정된 Codex 계정의 로그인·sandbox를 검증한다.
+5. 활성 프로젝트가 있으면 각 프로젝트에 지정된 Codex 계정이 저장되어 있고 `ready`인지 검증한다.
 6. 검증에 성공하면 프로젝트별 Teams App route를 등록하고 공유 HTTP listener를 한 번 시작한다. 실패하면 관리자 repair mode와 health 503을 유지한다.
 
 프로젝트가 없으면 setup mode와 health 200으로 관리자 입력을 기다린다. 초기 운영 clone은 첫 질문에서 수행된다. 관리자 `Git 확인`은 그 전에 별도 임시 shallow clone으로 연결과 tracked tree를 검사한다. 공통 Git 토큰은 HTTPS `clone`·`fetch`에만 전달한다. 전용 Codex 로그인 자동 bootstrap과 실제 private 저장소 E2E는 아직 실행하지 않았다.
@@ -108,7 +109,7 @@ openssl rand -hex 32
 | 항목 | 기본값 | 변경 조건 |
 | --- | ---: | --- |
 | 질문 길이 | 8 KiB | 실제 정상 질문이 반복 거부될 때 |
-| Codex turn timeout | 600초 | 실제 timeout 빈도와 부하 측정 후 |
+| Codex turn timeout | 1,800초(30분) | 실제 timeout 빈도와 부하 측정 후 |
 | 프로젝트별 Codex 실행 | 5개 | 계정·호스트 부하가 확인될 때 조정 |
 | 프로젝트별 대기 큐 | 50개 | 혼잡 빈도와 메모리 사용량 확인 후 |
 | Teams 중복 event hot cache | 10분, 최대 1,000개 | 영속 claim이 기준이며 재전송 패턴 측정 후 조정 |
@@ -152,9 +153,9 @@ openssl rand -hex 32
 | Teams 중복 이벤트 | SHA-256 event key의 SQLite claim 확인; 메모리 cache만으로 판정하지 않음 |
 | 전달 상태가 `pending`에 머묾 | 자동 재전송 금지; Teams 전달 여부를 확인하고 후속 수동 resend 기능 전까지 상태 보존 |
 | 전달 상태가 `delivery_failed` | 답변 기록을 보존하고 Teams 장애 확인; 자동 retry 없음 |
-| sandbox preflight 실패 | listener를 열지 말고 Docker user namespace·bubblewrap·permission profile 확인 |
+| Codex 계정 확인 실패 | listener를 열지 말고 해당 계정의 저장 상태와 프로젝트 배정을 확인 |
 | health의 `configured: false` | 관리자 웹에서 프로젝트를 추가·활성화하고 재시작 |
-| 설정 후 health 503 | 관리자 repair mode에서 Codex 계정 로그인·sandbox를 복구 후 재시작 |
+| 설정 후 health 503 | 관리자 repair mode에서 Codex 계정 연결과 프로젝트 배정을 복구 후 재시작 |
 
 ## 종료 절차
 
@@ -175,6 +176,6 @@ openssl rand -hex 32
 - 실제 운영 세션 만료와 동시 실행 수는 부하 측정이 필요하다.
 - 질문·답변은 SQLite에 저장된다. 실제 Teams 운영 전 보관 기간, 접근 권한, 개인정보 처리를 확정해야 한다.
 - 관리자 접근은 무인증 또는 임시 단일 token 역할이다. 운영 공유 전 SSO와 관리·원문 열람 권한을 분리해야 한다.
-- 저장된 ngrok 값으로 tunnel을 자동 시작하지 않는다.
+- 저장된 터널 값으로 ingress를 자동 시작하지 않는다.
 - Teams 전달 자동 retry와 관리자 수동 resend는 후속 범위다.
 - 정책 Push 직후 알림이나 선제 동기화는 Q&A 안정화 후 필요성을 판단한다.

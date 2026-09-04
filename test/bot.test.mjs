@@ -15,6 +15,7 @@ import {
   codexEnvironment,
   createCodexClientPool,
   createCodexQa,
+  permissionConfigArguments,
   QueueFullError,
   sessionKey,
   verifyCodexLogin,
@@ -26,7 +27,7 @@ import {
   createPolicyBotRuntime,
   listen,
 } from "../src/server.mjs";
-import { SessionStoreError, createSessionStore } from "../src/sessions.mjs";
+import { SessionStoreError, createSessionStore, errorExplanation } from "../src/sessions.mjs";
 
 const temporaryDirectories = [];
 const execFileAsync = promisify(execFile);
@@ -194,6 +195,59 @@ test("Codex 구조화 응답이 아니면 turn을 실패 처리한다", async ()
   }));
   assert.equal(conversation.turns.items[0].status, "failed");
   assert.equal(conversation.turns.items[0].answer, null);
+  assert.equal(
+    conversation.turns.items[0].error,
+    "name=Error message=Codex returned an invalid structured response",
+  );
+});
+
+test("실패 원인은 관리자 기록에 안전하게 저장한다", async () => {
+  const root = await temporaryDirectory();
+  const store = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  const key = sessionKey({ service: SERVICE, env: ENV, conversationId: "failed-detail" });
+  const { turnId } = await store.startTurn(key, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "failed-detail",
+    question: "질문",
+    createdAt: "2026-07-30T00:00:00.000Z",
+  });
+
+  await store.finishTurn(turnId, {
+    completedAt: "2026-07-30T00:00:01.000Z",
+    error: new Error("Authorization: Bearer abc.def"),
+  });
+
+  const conversation = await store.getConversation(key);
+  assert.match(conversation.turns.items[0].error, /message=\[redacted\]/);
+  assert.doesNotMatch(conversation.turns.items[0].error, /abc\.def/);
+});
+
+test("실패 원인에 알려진 오류의 한국어 설명을 함께 제공한다", async () => {
+  const root = await temporaryDirectory();
+  const store = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  const key = sessionKey({ service: SERVICE, env: ENV, conversationId: "error-description" });
+  const { turnId } = await store.startTurn(key, {
+    service: SERVICE,
+    env: ENV,
+    conversationId: "error-description",
+    question: "질문",
+    createdAt: "2026-07-30T00:00:00.000Z",
+  });
+  const error = Object.assign(new Error("The operation was aborted"), {
+    name: "AbortError",
+    code: "ABORT_ERR",
+  });
+
+  await store.finishTurn(turnId, {
+    completedAt: "2026-07-30T00:00:01.000Z",
+    error,
+  });
+
+  const conversation = await store.getConversation(key);
+  assert.match(conversation.turns.items[0].errorDescription, /작업이 중단되었습니다/);
+  assert.match(errorExplanation("name=CodexTimeoutError message=Codex timed out"), /30분/);
+  assert.equal(errorExplanation("name=Error message=unknown"), null);
 });
 
 test("기존 답변의 근거도 관리자 기록에서 분리해 보여준다", async () => {
@@ -485,7 +539,7 @@ test("basis가 바뀌면 기존 thread를 재개하지 않는다", async () => {
   assert.deepEqual(codex.calls.map(({ type }) => type), ["start", "run"]);
 });
 
-test("읽기 가이드를 prompt에 넣고 가이드 hash가 바뀌면 thread를 교체한다", async () => {
+test("읽기 경로를 prompt에 넣고 가이드 hash가 바뀌면 thread를 교체한다", async () => {
   const root = await temporaryDirectory();
   const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
   let context = "d".repeat(64);
@@ -513,9 +567,10 @@ test("읽기 가이드를 prompt에 넣고 가이드 hash가 바뀌면 thread를
     message: "정책 질문",
   });
   const firstPrompt = firstCodex.calls.find(({ type }) => type === "run").message;
-  assert.match(firstPrompt, /관리자 탐색 인덱스/);
+  assert.match(firstPrompt, /탐색 인덱스/);
   assert.match(firstPrompt, /\[policy\] policy\/docs\/index\.md/);
-  assert.match(firstPrompt, /정책을 먼저 읽는다/);
+  assert.match(firstPrompt, /선택된 source의 파일 목록과 관련 파일 본문을 직접 확인한다/);
+  assert.doesNotMatch(firstPrompt, /정책을 먼저 읽는다/);
 
   context = "e".repeat(64);
   const secondCodex = fakeCodex();
@@ -527,6 +582,97 @@ test("읽기 가이드를 prompt에 넣고 가이드 hash가 바뀌면 thread를
   });
   assert.equal(result.rotated, true);
   assert.deepEqual(secondCodex.calls.map(({ type }) => type), ["start", "run"]);
+});
+
+test("추가 지침과 서버 고정 응답 형식을 다음 turn prompt에 반영한다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  const codex = fakeCodex();
+  const qa = createCodexQa({ codex, repositories: fakeRepositories(root), sessions });
+
+  await qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "prompt-settings",
+    message: "현재 정책 동작을 설명해줘",
+    promptSettings: {
+      globalInstructions: "결론을 먼저 작성한다.",
+      projectInstructions: "정책과 코드의 차이를 마지막에 정리한다.",
+    },
+  });
+
+  const prompt = codex.calls.find(({ type }) => type === "run").message;
+  assert.match(prompt, /추가 지침:\n결론을 먼저 작성한다\./);
+  assert.doesNotMatch(prompt, /프로젝트 AI 추가 지침|관리자/);
+  assert.match(prompt, /질문:\n현재 정책 동작을 설명해줘\n\n응답 형식 \(서버 고정\):[\s\S]*짧은 구조화 보고서형/);
+  assert.match(prompt, /기본 핵심 내용은 5개 이내/);
+  assert.match(prompt, /추가로 확인하면 좋은 내용/);
+  assert.match(prompt, /후속 질문을 제안하지 않는다/);
+  const stored = (await sessions.getConversation(sessionKey({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "prompt-settings",
+  }))).turns.items[0].codexPrompt;
+  assert.equal(stored, prompt);
+});
+
+test("추가 지침이 비어 있으면 prompt 섹션을 생략한다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  const codex = fakeCodex();
+  const qa = createCodexQa({ codex, repositories: fakeRepositories(root), sessions });
+
+  await qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "empty-prompt-settings",
+    message: "정책 질문",
+    promptSettings: { globalInstructions: "   " },
+  });
+
+  const prompt = codex.calls.find(({ type }) => type === "run").message;
+  assert.doesNotMatch(prompt, /추가 지침:/);
+});
+
+test("관리자 모델·추론 수준을 Codex 실행 옵션에 반영한다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  const codex = fakeCodex();
+  const qa = createCodexQa({ codex, repositories: fakeRepositories(root), sessions });
+
+  await qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "model-settings",
+    message: "정책 질문",
+    promptSettings: { model: "gpt-5.5", reasoningEffort: "medium" },
+  });
+
+  assert.deepEqual(codex.calls.find(({ type }) => type === "start").options, {
+    ...readOnlyOptions(root),
+    model: "gpt-5.5",
+    modelReasoningEffort: "medium",
+  });
+});
+
+test("Luna에 남아 있는 minimal 설정은 Codex 실행 전에 high로 보정한다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  const codex = fakeCodex();
+  const qa = createCodexQa({ codex, repositories: fakeRepositories(root), sessions });
+
+  await qa.ask({
+    service: SERVICE,
+    env: ENV,
+    conversationId: "legacy-luna-minimal",
+    message: "정책 질문",
+    promptSettings: { model: "gpt-5.6-luna", reasoningEffort: "minimal" },
+  });
+
+  assert.equal(
+    codex.calls.find(({ type }) => type === "start").options.modelReasoningEffort,
+    "high",
+  );
 });
 
 test("예약어 참조 범위를 turn prompt에 넣고 기존 Codex thread를 재개한다", async () => {
@@ -1090,13 +1236,15 @@ test("운영 SQLite v3 schema를 데이터 보존하며 최신 schema로 이관�
   await migratedStore.initialize();
 
   const migrated = new DatabaseSync(filePath);
-  assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 8);
+  assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 9);
   assert.equal(migrated.prepare("SELECT count(*) AS count FROM teams_events").get().count, 0);
   assert.equal(migrated.prepare("PRAGMA table_info(teams_events)").all()
     .some(({ name }) => name === "ack_activity_id"), true);
   assert.equal(migrated.prepare("SELECT count(*) AS count FROM turns").get().count, 1);
   assert.equal(migrated.prepare("SELECT codex_prompt FROM turns").get().codex_prompt, null);
   assert.equal(migrated.prepare("SELECT evidence FROM turns").get().evidence, null);
+  assert.equal(migrated.prepare("PRAGMA table_info(turns)").all()
+    .some(({ name }) => name === "error_message"), true);
   assert.equal(migrated.prepare("SELECT account_id FROM conversations WHERE session_key = ?")
     .get(key).account_id, "account-a");
   migrated.close();
@@ -1157,6 +1305,20 @@ test("Codex 자식 환경에서 일반 secret을 제외한다", () => {
     exclude: ["CODEX_HOME", "CODEX_SQLITE_HOME"],
   });
   assert.equal(options.config.features.apps, false);
+});
+
+test("Linux Codex 실행 권한에 계정별 런타임 보조 경로를 포함한다", () => {
+  if (process.platform !== "linux") return;
+  const options = codexClientOptions({
+    CODEX_HOME: "/var/lib/policy-bot/codex/policy-bot-account-homes/taylor",
+    PATH: "/usr/bin",
+  });
+  const filesystem = options.config.permissions.policy_bot_readonly.filesystem;
+  assert.equal(
+    filesystem["/var/lib/policy-bot/codex/policy-bot-account-homes/taylor/tmp/arg0"],
+    "read",
+  );
+  assert.ok(Object.keys(filesystem).some((path) => path.endsWith("/node_modules/@openai")));
 });
 
 test("계정별 Codex client가 HOME을 분리하고 재사용된다", () => {
@@ -1286,7 +1448,7 @@ test("프로젝트가 지정한 Codex 계정만 preflight한다", async () => {
     dataDirectory: join(root, "data"),
     projects: [],
     loginPreflight: async ({ codexEnv }) => calls.push(codexEnv.CODEX_HOME.split("/").at(-1)),
-    sandboxPreflight: async () => {},
+    sandboxPreflight: null,
   });
   await runtime.sessions.registerAccount("project-account");
   await runtime.sessions.setAccountStatus("project-account", "ready");
@@ -1322,7 +1484,8 @@ test("Codex sandbox preflight가 작업공간과 외부 canary를 분리한다",
   assert.equal(calls[0].executable, process.execPath);
   assert.equal(calls[0].args.includes("--permission-profile"), true);
   assert.equal(
-    calls[0].args.includes('permissions.policy_bot_readonly.filesystem.:workspace_roots="read"'),
+    calls[0].args.some((arg) => arg.includes('permissions.policy_bot_readonly.filesystem={')
+      && arg.includes('\":workspace_roots\"=\"read\"')),
     true,
   );
   assert.match(calls[0].args.at(-5), /cat/);
@@ -1331,6 +1494,18 @@ test("Codex sandbox preflight가 작업공간과 외부 canary를 분리한다",
   assert.equal(calls[0].options.env.CLIENT_SECRET, undefined);
   assert.deepEqual(await readdir(dataDirectory), []);
   assert.deepEqual(await readdir(codexHome), []);
+});
+
+test("sandbox preflight가 Codex 런타임 보조 경로를 읽기 전용으로 연다", () => {
+  const args = permissionConfigArguments({
+    readableRoots: ["/app/node_modules/@openai", "/var/lib/policy-bot/codex/tmp/arg0"],
+  });
+  assert.equal(
+    args.includes(
+      'permissions.policy_bot_readonly.filesystem={":root"="deny",":minimal"="read",":workspace_roots"="read",":tmpdir"="deny",":slash_tmp"="deny","/app/node_modules/@openai"="read","/var/lib/policy-bot/codex/tmp/arg0"="read"}',
+    ),
+    true,
+  );
 });
 
 test("HTTP 경계가 정상 요청과 과대 요청을 구분한다", async () => {
@@ -1485,6 +1660,7 @@ function fakeCodex({
 function readOnlyOptions(workingDirectory) {
   return {
     workingDirectory,
+    sandboxMode: "read-only",
     skipGitRepoCheck: true,
     webSearchMode: "disabled",
     approvalPolicy: "never",

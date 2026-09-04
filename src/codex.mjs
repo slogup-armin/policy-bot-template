@@ -1,21 +1,29 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Codex } from "@openai/codex-sdk";
 import { codexAccountEnvironment, normalizeCodexAccountId } from "./accounts.mjs";
+import {
+  CODEX_MODEL_OPTIONS,
+  DEFAULT_CODEX_MODEL,
+  DEFAULT_CODEX_REASONING_EFFORT,
+  normalizeCodexReasoningEffort,
+  reasoningEffortOptionsForModel,
+} from "./prompt-settings.mjs";
 import { normalizeCommitId } from "./repositories.mjs";
 
 const execFileAsync = promisify(execFile);
 const CODEX_EXECUTABLE = fileURLToPath(new URL("../bin/policy-bot-codex", import.meta.url));
+const CODEX_SCRIPT = fileURLToPath(new URL("../node_modules/@openai/codex/bin/codex.js", import.meta.url));
 const PERMISSION_PROFILE = "policy_bot_readonly";
-const DEFAULT_TIMEOUT_MS = 10 * 60_000;
+const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_BATCH_CONCURRENCY = 5;
 const DEFAULT_BATCH_QUEUE_LIMIT = 50;
-const DEFAULT_MODEL = "gpt-5.6-luna";
-const DEFAULT_MODEL_REASONING_EFFORT = "high";
+const DEFAULT_MODEL = DEFAULT_CODEX_MODEL;
+const DEFAULT_MODEL_REASONING_EFFORT = DEFAULT_CODEX_REASONING_EFFORT;
 const CODEX_OUTPUT_SCHEMA = {
   type: "object",
   properties: {
@@ -40,12 +48,21 @@ const CODEX_OUTPUT_SCHEMA = {
 };
 
 const DEVELOPER_INSTRUCTIONS = `현재 작업공간의 승인 정책과 tracked source만 근거로 질문에 답하라.
-- 관리자 탐색 인덱스가 있으면 역할·경로·읽는 조건에 따라 우선 확인한다.
+- 탐색 인덱스가 있으면 역할·경로·읽는 조건에 따라 우선 확인한다.
+- 선택된 source의 파일 목록과 관련 파일 본문을 직접 확인한다.
+- source 경로는 policy/ 또는 repositories/<name>/ 아래이며, 탐색 인덱스는 경로 힌트일 뿐 근거를 대신하지 않는다.
+- 문서 존재·경로를 묻는 질문은 실제 파일 목록과 본문을 확인한 경우에만 답한다.
 - 정책 질문은 policy 역할 source, 구현 질문은 backend·frontend 역할 source를 확인한다.
 - 정책과 코드가 다르면 차이를 명시한다.
-- 답변은 설명 없이 JSON 객체 하나만 출력한다. answer는 질문에 맞는 읽기 쉬운 보고서형으로 작성한다.
-- 결론과 핵심 내용을 먼저 제시하고, 필요할 때만 제목·불릿·번호 목록·표를 사용한다.
-- 불필요한 섹션을 억지로 만들지 말고 긴 단일 문단은 피한다.
+- 설명 없이 JSON 객체 하나만 출력한다.
+- answer는 질문에 맞는 짧은 구조화 보고서형으로 작성한다.
+- 결론과 핵심 내용을 먼저 제시하고, 기본 핵심 내용은 5개 이내로 정리한다.
+- 필요할 때만 제목, 불릿, 번호 목록, 표를 사용한다.
+- 사용자가 표·전체 목록·상세 근거를 명시한 경우에만 세부 범위를 확장한다.
+- 이전 답변을 반복하지 말고, 후속 질문에서는 요청한 항목만 자세히 설명한다.
+- 의미 있을 때만 answer 문자열 마지막에 '추가로 확인하면 좋은 내용' 섹션으로 후속 질문을 최대 3개 제안한다.
+- '--help'나 단순 사실 답변에는 후속 질문을 제안하지 않는다.
+- 불필요한 섹션을 억지로 만들지 말고, 긴 단일 문단은 피한다.
 - JSON 최상위 키는 answer(문자열)와 evidence(배열)만 사용한다.
 - evidence 각 항목은 source, path, ref, summary 문자열을 사용한다.
 - 확인할 근거가 없으면 evidence를 빈 배열로 둔다.
@@ -89,13 +106,14 @@ function createCodexQa({
   }
   if (!Number.isInteger(maxQueued) || maxQueued < 0) throw new TypeError("invalid maxQueued");
   if (!String(model || "").trim()) throw new TypeError("model is required");
-  if (!/^(?:minimal|low|medium|high|xhigh)$/.test(modelReasoningEffort)) {
+  if (!reasoningEffortOptionsForModel(model).includes(modelReasoningEffort)) {
     throw new TypeError("invalid modelReasoningEffort");
   }
   const fallbackCodex = codex || (!codexForAccount ? new Codex(codexClientOptions(codexEnv)) : null);
   const resolveCodex = codexForAccount || (() => fallbackCodex);
 
   const batches = new Map();
+  let reloadVersion = 0;
 
   function ask({
     service,
@@ -105,6 +123,7 @@ function createCodexQa({
     originalMessage,
     sourceNames,
     commitId,
+    promptSettings,
     signal,
     eventKey,
     previousEventKey,
@@ -124,7 +143,7 @@ function createCodexQa({
     const key = sessionKey({ ...scope, conversationId: normalizedConversationId });
     const queueKey = scopeKey(scope);
     let batch = batches.get(queueKey);
-    if (batch?.prepareError) {
+    if (batch?.prepareError || batch?.reloadVersion !== reloadVersion) {
       batches.delete(queueKey);
       batch = null;
     }
@@ -160,7 +179,10 @@ function createCodexQa({
             await sessions.setTeamsAckActivity(eventKey, ackActivityId, now().toISOString());
           } catch (error) {
             try {
-              await sessions.finishTurn(started.turnId, { completedAt: now().toISOString() });
+              await sessions.finishTurn(started.turnId, {
+                completedAt: now().toISOString(),
+                error,
+              });
             } catch {
               // 원래 acknowledgement 저장 오류를 유지한다.
             }
@@ -176,6 +198,7 @@ function createCodexQa({
           message,
           sourceNames: selectedSourceNames,
           commitId: selectedCommitId,
+          promptSettings,
           signal,
           turnId: started.turnId,
           accountId: started.accountId,
@@ -197,6 +220,7 @@ function createCodexQa({
     return {
       scope,
       queueKey,
+      reloadVersion,
       queue: [],
       active: new Set(),
       busyConversations: new Set(),
@@ -253,6 +277,7 @@ function createCodexQa({
         message: job.message,
         sourceNames: job.sourceNames,
         commitId: job.commitId,
+        promptSettings: job.promptSettings,
         snapshot: batch.snapshot,
         signal: job.signal,
       });
@@ -267,7 +292,10 @@ function createCodexQa({
     } catch (error) {
       if (!finished) {
         try {
-          await sessions.finishTurn(job.turnId, { completedAt: now().toISOString() });
+          await sessions.finishTurn(job.turnId, {
+            completedAt: now().toISOString(),
+            error,
+          });
         } catch (finishError) {
           error = finishError;
         }
@@ -283,7 +311,10 @@ function createCodexQa({
   async function failQueuedJob(batch, job, error) {
     batch.settling += 1;
     try {
-      await sessions.finishTurn(job.turnId, { completedAt: now().toISOString() });
+      await sessions.finishTurn(job.turnId, {
+        completedAt: now().toISOString(),
+        error,
+      });
       job.reject(error);
     } catch (finishError) {
       job.reject(finishError);
@@ -299,6 +330,10 @@ function createCodexQa({
     }
   }
 
+  function reload() {
+    reloadVersion += 1;
+  }
+
   async function askOnce({
     codexClient,
     key,
@@ -306,21 +341,29 @@ function createCodexQa({
     message,
     sourceNames,
     commitId,
+    promptSettings,
     snapshot,
     signal,
   }) {
     const { basis, guide, workingDirectory } = snapshot;
     const existing = await sessions.get(key);
     const canResume = Boolean(existing) && sameBasis(existing.basis, basis);
-    const codexPrompt = prompt(message, basis, guide, sourceNames, commitId);
+    const codexPrompt = prompt(message, basis, guide, sourceNames, commitId, promptSettings);
     await sessions.setTurnPrompt(turnId, codexPrompt);
+    const selectedModel = promptSettings?.model || model;
+    const selectedReasoningEffort = normalizeCodexReasoningEffort(
+      promptSettings?.reasoningEffort || modelReasoningEffort,
+      selectedModel,
+    );
+    if (!CODEX_MODEL_OPTIONS.includes(selectedModel)) throw new Error("invalid model");
     const options = {
       workingDirectory,
+      sandboxMode: "read-only",
       skipGitRepoCheck: true,
       webSearchMode: "disabled",
       approvalPolicy: "never",
-      model,
-      modelReasoningEffort,
+      model: selectedModel,
+      modelReasoningEffort: selectedReasoningEffort,
     };
     let thread = canResume
       ? codexClient.resumeThread(existing.threadId, options)
@@ -356,7 +399,7 @@ function createCodexQa({
     };
   }
 
-  return { ask };
+  return { ask, reload };
 }
 
 function parseCodexResponse(value) {
@@ -413,7 +456,7 @@ function missingThreadError(error) {
     .test(String(error?.message || ""));
 }
 
-function prompt(message, basis, guide, sourceNames = null, commitId = null) {
+function prompt(message, basis, guide, sourceNames = null, commitId = null, promptSettings = null) {
   const selected = sourceNames === null ? null : new Set(sourceNames);
   if (selected) {
     for (const name of selected) {
@@ -431,10 +474,10 @@ function prompt(message, basis, guide, sourceNames = null, commitId = null) {
     "범위 밖 source는 새로 읽지 말라.",
     "이전 대화 내용은 참고 컨텍스트일 뿐, 새 근거로 사용하지 말라.",
   ] : [];
+  const globalInstructions = String(promptSettings?.globalInstructions || "").trim();
   const index = guide ? [
     "",
-    "관리자 탐색 인덱스:",
-    `- 공통 지침: ${guide.instructions || "없음"}`,
+    "탐색 인덱스:",
     ...guide.entries
       .filter((entry) => !selected || selected.has(entry.source))
       .flatMap((entry) => [
@@ -443,7 +486,12 @@ function prompt(message, basis, guide, sourceNames = null, commitId = null) {
       `  - 메모: ${entry.note || "없음"}`,
       ]),
     "- 이 인덱스는 탐색 우선순위이며, 답변 근거는 실제 파일 내용으로 확인한다.",
+    "- 선택된 source의 파일 목록과 관련 파일 본문을 직접 확인한다.",
   ] : [];
+  const editable = [
+    ...(globalInstructions ? ["", "추가 지침:", globalInstructions] : []),
+    ...index,
+  ];
   const commit = commitId ? [
     "",
     "특정 정책 커밋 검토:",
@@ -455,14 +503,26 @@ function prompt(message, basis, guide, sourceNames = null, commitId = null) {
   return [
     ...scope,
     ...(scope.length ? [""] : []),
-    "자료 기준 commit:",
+    "동기화 기준 commit:",
     `- policy: ${basis.policy}`,
     ...repositories,
-    ...index,
+    ...editable,
     ...commit,
     "",
     "질문:",
     String(message || ""),
+    "",
+    "응답 형식 (서버 고정):",
+    "- JSON 객체 하나만 출력한다: answer(string), evidence(array)",
+    "- evidence 항목: source, path, ref, summary",
+    "- answer는 질문에 맞는 짧은 구조화 보고서형으로 작성한다.",
+    "- 결론과 핵심 내용을 먼저 제시하고, 기본 핵심 내용은 5개 이내로 정리한다.",
+    "- 필요할 때만 제목, 불릿, 번호 목록, 표를 사용한다.",
+    "- 사용자가 표·전체 목록·상세 근거를 명시한 경우에만 세부 범위를 확장한다.",
+    "- 이전 답변을 반복하지 말고, 후속 질문에서는 요청한 항목만 자세히 설명한다.",
+    "- 의미 있을 때만 answer 문자열 마지막에 `추가로 확인하면 좋은 내용` 섹션으로 후속 질문을 최대 3개 제안한다.",
+    "- `--help`나 단순 사실 답변에는 후속 질문을 제안하지 않는다.",
+    "- 불필요한 섹션을 억지로 만들지 말고, 긴 단일 문단은 피한다.",
   ].join("\n");
 }
 
@@ -535,22 +595,19 @@ function codexEnvironment(env = process.env) {
 
 function codexClientOptions(env = process.env) {
   // ponytail: 로컬 1단계는 기존 로그인을 재사용한다. Teams 연결 전 전용 CODEX_HOME으로 개인 MCP·session을 격리한다.
+  const runtimeEnv = codexEnvironment(env);
   return {
     codexPathOverride: CODEX_EXECUTABLE,
-    env: codexEnvironment(env),
+    env: runtimeEnv,
     config: {
       cli_auth_credentials_store: "file",
       developer_instructions: DEVELOPER_INSTRUCTIONS,
       default_permissions: PERMISSION_PROFILE,
       permissions: {
         [PERMISSION_PROFILE]: {
-          filesystem: {
-            ":root": "deny",
-            ":minimal": "read",
-            ":workspace_roots": "read",
-            ":tmpdir": "deny",
-            ":slash_tmp": "deny",
-          },
+          filesystem: permissionFilesystem(
+            sandboxRuntimeReadableRoots(CODEX_SCRIPT, runtimeEnv.CODEX_HOME),
+          ),
           network: { enabled: false },
         },
       },
@@ -567,6 +624,17 @@ function codexClientOptions(env = process.env) {
       },
     },
   };
+}
+
+function permissionFilesystem(readableRoots = []) {
+  return Object.fromEntries([
+    [":root", "deny"],
+    [":minimal", "read"],
+    [":workspace_roots", "read"],
+    [":tmpdir", "deny"],
+    [":slash_tmp", "deny"],
+    ...readableRoots.filter(Boolean).map((root) => [root, "read"]),
+  ]);
 }
 
 function createCodexClientPool({
@@ -588,18 +656,26 @@ function createCodexClientPool({
   return { environment, get };
 }
 
-function permissionConfigArguments() {
-  return [
+function permissionConfigArguments({ readableRoots = [] } = {}) {
+  const filesystem = Object.entries(permissionFilesystem(readableRoots))
+    .map(([path, access]) => `${JSON.stringify(path)}=${JSON.stringify(access)}`)
+    .join(",");
+  const args = [
     "--config", `default_permissions=${JSON.stringify(PERMISSION_PROFILE)}`,
-    "--config", `permissions.${PERMISSION_PROFILE}.filesystem.:root=\"deny\"`,
-    "--config", `permissions.${PERMISSION_PROFILE}.filesystem.:minimal=\"read\"`,
-    "--config", `permissions.${PERMISSION_PROFILE}.filesystem.:workspace_roots=\"read\"`,
-    "--config", `permissions.${PERMISSION_PROFILE}.filesystem.:tmpdir=\"deny\"`,
-    "--config", `permissions.${PERMISSION_PROFILE}.filesystem.:slash_tmp=\"deny\"`,
+    "--config", `permissions.${PERMISSION_PROFILE}.filesystem={${filesystem}}`,
     "--config", `permissions.${PERMISSION_PROFILE}.network.enabled=false`,
     "--config", `shell_environment_policy.inherit=\"core\"`,
     "--config", `shell_environment_policy.exclude=[\"CODEX_HOME\",\"CODEX_SQLITE_HOME\"]`,
   ];
+  return args;
+}
+
+function sandboxRuntimeReadableRoots(codexScript, codexHome) {
+  if (process.platform !== "linux" || !String(codexHome || "").trim()) return [];
+  const packageScope = resolve(dirname(codexScript), "../..");
+  const roots = [join(codexHome, "tmp", "arg0")];
+  if (packageScope.endsWith(join("node_modules", "@openai"))) roots.unshift(packageScope);
+  return roots;
 }
 
 async function verifyCodexLogin({
@@ -642,6 +718,7 @@ async function verifyCodexSandbox({
   const allowedFile = join(workspace, "allowed.txt");
   const forbiddenFile = join(forbidden, "forbidden.txt");
   const writeTarget = join(workspace, "must-not-write");
+  const runtimeReadableRoots = sandboxRuntimeReadableRoots(codexScript, codexHome);
   await Promise.all([
     writeFile(allowedFile, "allowed\n", { mode: 0o600 }),
     writeFile(forbiddenFile, "forbidden\n", { mode: 0o600 }),
@@ -651,7 +728,7 @@ async function verifyCodexSandbox({
       process.execPath,
       [
         codexScript,
-        ...permissionConfigArguments(),
+        ...permissionConfigArguments({ readableRoots: runtimeReadableRoots }),
         "sandbox",
         "--permission-profile", PERMISSION_PROFILE,
         "--cd", workspace,

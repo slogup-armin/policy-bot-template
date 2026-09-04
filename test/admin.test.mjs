@@ -70,6 +70,31 @@ test("device login 완료 후 검증된 계정만 ready로 바꾼다", async () 
   });
 });
 
+test("device login은 app-server account/read 후 별도 사전검증 없이 계정을 ready로 만든다", async () => {
+  const root = await temporaryDirectory();
+  const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
+  await sessions.initialize();
+  const children = [];
+  const manager = createDeviceLoginManager({
+    accountEnvironment: (accountId) => codexAccountEnvironment({
+      CODEX_HOME: join(root, "codex"),
+    }, accountId),
+    dataDirectory: join(root, "data"),
+    sessions,
+    spawnImpl: respondingSpawn(children),
+    verifyLogin: null,
+    verifySandbox: null,
+  });
+
+  await manager.start("without-sandbox");
+  children[0].complete(true);
+  await waitFor(() => manager.get("without-sandbox").status === "completed");
+
+  assert.equal((await sessions.listAccounts()).find(({ id }) => id === "without-sandbox").status,
+    "ready");
+  await manager.dispose();
+});
+
 test("device login 취소와 실패는 code와 원시 오류를 남기지 않는다", async () => {
   const root = await temporaryDirectory();
   const sessions = createSessionStore({ filePath: join(root, "sessions.sqlite") });
@@ -193,7 +218,7 @@ test("device login 종료가 응답 없는 child를 강제 종료할 때까지 �
   assert.deepEqual(children[0].killSignals, ["SIGTERM", "SIGKILL"]);
 });
 
-test("운영 준비 상태는 Bot·Codex·Git·ngrok을 안전하게 요약한다", () => {
+test("운영 준비 상태는 Bot·Codex·Git·공개 endpoint를 안전하게 요약한다", () => {
   const project = adminProject();
   project.teams = { ...project.teams, passwordConfigured: true };
   const readiness = operationalReadiness({
@@ -201,8 +226,8 @@ test("운영 준비 상태는 Bot·Codex·Git·ngrok을 안전하게 요약한�
       restartRequired: false,
       network: {
         gitTokenConfigured: true,
-        ngrokDomain: "company.ngrok.app",
-        ngrokAuthtokenConfigured: true,
+        publicDomain: "company.example.com",
+        tunnelTokenConfigured: true,
       },
       projects: [project],
     },
@@ -215,7 +240,7 @@ test("운영 준비 상태는 Bot·Codex·Git·ngrok을 안전하게 요약한�
     { id: "bot", status: "ready" },
     { id: "codex", status: "ready" },
     { id: "git", status: "ready" },
-    { id: "ngrok", status: "ready" },
+    { id: "ingress", status: "ready" },
   ]);
   assert.deepEqual(readiness.blockers, []);
   assert.equal(JSON.stringify(readiness).includes("teams-secret-value"), false);
@@ -248,6 +273,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   const loginCalls = [];
   const inspectionCalls = [];
   const verificationCalls = [];
+  let settingsChanges = 0;
   let verificationAllowed = false;
   const handler = createAdminRequestHandler({
     sessions,
@@ -282,6 +308,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
         return { accountId, status: "pending", userCode: "CODE", verificationUrl: "https://example.test" };
       },
     },
+    onSettingsChanged: async () => { settingsChanges += 1; },
   });
 
   assert.equal((await adminRequest(handler, { url: "/api/admin/accounts" })).status, 401);
@@ -298,13 +325,22 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.match(page.body, /이 봇이 사용할 계정/);
   assert.match(page.body, /project-endpoint-preview/);
   assert.doesNotMatch(page.body, /id="project-id"/);
-  assert.match(page.body, /모든 프로젝트가 Git 인증과 ngrok 하나를 공유/);
+  assert.match(page.body, /모든 프로젝트가 Git 인증과 공개 endpoint 하나를 공유/);
   assert.match(page.body, /source-picker-dialog/);
   assert.match(page.body, /읽을 파일·폴더 선택/);
   assert.match(page.body, /source-path-notes/);
+  assert.match(page.body, /id="prompt-settings-title"/);
+  assert.match(page.body, /공통 --help/);
+  assert.match(page.body, /id="save-ai-settings"/);
+  assert.match(page.body, /추가 지침 \(선택\)/);
+  assert.match(page.body, /최종 프롬프트/);
   assert.match(page.body, /reading-prompt-preview/);
   assert.match(page.body, /AI 전달 프롬프트 미리보기/);
   assert.match(page.body, /id="git-token"/);
+  assert.match(page.body, /id="git-token-toggle"/);
+  assert.match(page.body, /id="tunnel-token-toggle"/);
+  assert.match(page.body, /id="teams-password-toggle"/);
+  assert.match(page.body, /class="secret-field"/);
   assert.match(page.body, /Classic PAT는 쓰기 권한도 포함/);
   assert(page.body.indexOf('aria-label="공통 설정"') < page.body.indexOf('aria-labelledby="settings-title"'));
   assert.match(page.headers["content-security-policy"], /frame-ancestors 'none'/);
@@ -314,10 +350,21 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.match(adminScript.body, /\/api\/admin\/readiness/);
   assert.match(adminScript.body, /Git 확인/);
   assert.match(adminScript.body, /path-tree-node/);
-  assert.match(adminScript.body, /관리자 탐색 인덱스/);
+  assert.match(adminScript.body, /탐색 인덱스/);
+  assert.match(adminScript.body, /이번 turn 참조 범위/);
+  assert.match(adminScript.body, /Codex 공통 지침 \(수정 불가\)/);
+  assert.match(adminScript.body, /응답 형식 \(서버 고정\)/);
+  assert.match(adminScript.body, /Codex 공통 지침 \(서버 고정\)/);
+  assert.match(adminScript.body, /짧은 구조화 보고서형/);
+  assert.match(adminScript.body, /추가로 확인하면 좋은 내용/);
+  assert.match(adminScript.body, /turn별 프롬프트 예시/);
   assert.match(adminScript.body, /참조 조건/);
   assert.match(adminScript.body, /내용 설명/);
   assert.match(adminScript.body, /연결 삭제/);
+  assert.match(adminScript.body, /function toggleSecretField/);
+  assert.match(adminScript.body, /window\.isSecureContext/);
+  assert.match(adminScript.body, /document\.addEventListener\("copy"/);
+  assert.match(adminScript.body, /document\.execCommand\("copy"\)/);
   const conversationPage = await adminRequest(handler, { url: "/admin/conversations" });
   assert.equal(conversationPage.status, 200);
   assert.match(conversationPage.body, /대화 목록/);
@@ -342,13 +389,32 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
     token,
     body: JSON.stringify({
       gitToken: "git-secret-value",
-      ngrokDomain: "company.ngrok.app",
-      ngrokAuthtoken: "ngrok-secret-value",
+      publicDomain: "company.example.com",
+      tunnelToken: "tunnel-secret-value",
     }),
   });
   assert.equal(network.status, 200);
-  assert.equal(network.body.includes("ngrok-secret-value"), false);
+  assert.equal(network.body.includes("tunnel-secret-value"), false);
   assert.equal(network.body.includes("git-secret-value"), false);
+  assert.equal(settingsChanges, 1);
+  const promptSettings = await adminRequest(handler, {
+    method: "PATCH",
+    url: "/api/admin/prompt-settings",
+    token,
+    body: JSON.stringify({
+      helpText: "**도움말**",
+      globalInstructions: "결론부터 작성한다.",
+      model: "gpt-5.5",
+      reasoningEffort: "medium",
+    }),
+  });
+  assert.equal(promptSettings.status, 200);
+  assert.deepEqual(JSON.parse(promptSettings.body).data, {
+    helpText: "**도움말**",
+    globalInstructions: "결론부터 작성한다.",
+    model: "gpt-5.5",
+    reasoningEffort: "medium",
+  });
   const project = await adminRequest(handler, {
     method: "POST",
     url: "/api/admin/projects",
@@ -358,8 +424,9 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.equal(project.status, 201);
   assert.equal(project.body.includes("teams-secret-value"), false);
   assert.equal(JSON.parse(project.body).data.messagingEndpoint,
-    "https://company.ngrok.app/api/messages/orders-dev");
+    "https://company.example.com/api/messages/orders-dev");
   assert.equal(JSON.parse(project.body).data.codexAccountId, "account-b");
+  assert.equal(settingsChanges, 2);
   const readiness = await adminRequest(handler, { url: "/api/admin/readiness", token });
   assert.equal(readiness.status, 200);
   assert.equal(JSON.parse(readiness.body).data.overall, "attention");
@@ -407,6 +474,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.equal(updated.status, 200);
   assert.equal((await settings.get({ secrets: true })).projects[0].teams.password,
     "teams-secret-value");
+  assert.equal(settingsChanges, 3);
 
   const rejectedMutation = await adminRequest(handler, {
     method: "POST",
@@ -483,6 +551,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   });
   assert.equal(removed.status, 200);
   assert.equal((await settings.get()).projects.length, 0);
+  assert.equal(settingsChanges, 4);
 
   assert.deepEqual(adminConfiguration({}), {
     allowedHosts: [],
@@ -517,7 +586,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
     url: "/api/admin/network",
     host: "admin.internal.example:5051",
     origin: "http://admin.internal.example:5051",
-    body: JSON.stringify({ ngrokDomain: "internal.ngrok.app", ngrokAuthtoken: "" }),
+    body: JSON.stringify({ publicDomain: "internal.example.com", tunnelToken: "" }),
   });
   assert.equal(internalMutation.status, 200);
 });

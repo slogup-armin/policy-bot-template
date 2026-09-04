@@ -9,6 +9,10 @@ import {
   settingsFromLegacyProjects,
   settingsProjects,
 } from "../src/settings.mjs";
+import {
+  DEFAULT_HELP_MESSAGE,
+  reasoningEffortOptionsForModel,
+} from "../src/prompt-settings.mjs";
 
 const temporaryDirectories = [];
 const APP_ID = "11111111-1111-4111-8111-111111111111";
@@ -26,8 +30,14 @@ test("설정을 원자 파일에 저장하고 secret은 공개 결과에서 제�
     version: 1,
     network: {
       gitTokenConfigured: false,
-      ngrokDomain: "",
-      ngrokAuthtokenConfigured: false,
+      publicDomain: "",
+      tunnelTokenConfigured: false,
+    },
+    promptSettings: {
+      helpText: DEFAULT_HELP_MESSAGE,
+      globalInstructions: "",
+      model: "gpt-5.6-luna",
+      reasoningEffort: "high",
     },
     projects: [],
     restartRequired: false,
@@ -36,24 +46,42 @@ test("설정을 원자 파일에 저장하고 secret은 공개 결과에서 제�
 
   await store.updateNetwork({
     gitToken: "git-private-token",
-    ngrokDomain: "https://company.ngrok.app",
-    ngrokAuthtoken: "ngrok-private-token",
+    publicDomain: "https://company.example.com",
+    tunnelToken: "tunnel-private-token",
   });
+  assert.equal((await store.get()).restartRequired, false);
   const created = await store.createProject(project());
   assert.equal(created.teams.passwordConfigured, true);
   assert.equal(created.messagingEndpoint,
-    "https://company.ngrok.app/api/messages/orders-dev");
+    "https://company.example.com/api/messages/orders-dev");
   assert.equal(JSON.stringify(created).includes("teams-private-secret"), false);
 
   const publicValue = await store.get();
-  assert.equal(publicValue.network.ngrokAuthtokenConfigured, true);
+  assert.equal(publicValue.network.tunnelTokenConfigured, true);
   assert.equal(publicValue.network.gitTokenConfigured, true);
   assert.equal(publicValue.restartRequired, true);
   assert.equal(JSON.stringify(publicValue).includes("private"), false);
   const stored = JSON.parse(await readFile(filePath, "utf8"));
-  assert.equal(stored.network.ngrokAuthtoken, "ngrok-private-token");
+  assert.equal(stored.network.tunnelToken, "tunnel-private-token");
   assert.equal(stored.network.gitToken, "git-private-token");
   assert.equal(stored.projects[0].teams.password, "teams-private-secret");
+});
+
+test("기존 ngrok 네트워크 키를 공개 endpoint 키로 호환한다", () => {
+  const normalized = normalizeSettings({
+    version: 1,
+    network: {
+      gitToken: "git-token",
+      ngrokDomain: "https://legacy.example.com",
+      ngrokAuthtoken: "legacy-tunnel-token",
+    },
+    projects: [],
+  });
+  assert.deepEqual(normalized.network, {
+    gitToken: "git-token",
+    publicDomain: "legacy.example.com",
+    tunnelToken: "legacy-tunnel-token",
+  });
 });
 
 test("재시작 뒤 설정 변경이 있을 때만 재시작 필요로 표시한다", async () => {
@@ -64,7 +92,19 @@ test("재시작 뒤 설정 변경이 있을 때만 재시작 필요로 표시한
   assert.equal((await store.get()).restartRequired, false);
   assert.equal((await store.get()).projects[0].restartRequired, false);
 
-  await store.updateProject("orders-dev", { readingGuide: { instructions: "변경", entries: [] } });
+  await store.updateProject("orders-dev", { readingGuide: { instructions: "변경" } });
+  assert.equal((await store.get()).restartRequired, false);
+  await store.updateProject("orders-dev", { helpAppendix: "이 프로젝트 안내" });
+  assert.equal((await store.get()).restartRequired, false);
+  await store.updatePromptSettings({ globalInstructions: "결론부터 작성" });
+  assert.equal((await store.get()).restartRequired, false);
+  await store.updateProject("orders-dev", { teams: { allowedTeamIds: ["team-1"] } });
+  assert.equal((await store.get()).restartRequired, false);
+  await store.updateProject("orders-dev", { codexAccountId: "another-account" });
+  assert.equal((await store.get()).restartRequired, false);
+  await store.updateProject("orders-dev", {
+    teams: { appId: "33333333-3333-4333-8333-333333333333" },
+  });
   assert.equal((await store.get()).restartRequired, true);
   assert.equal((await store.get()).projects[0].restartRequired, true);
 
@@ -79,22 +119,22 @@ test("빈 secret 수정은 보존하고 null은 비활성 프로젝트에서 삭
   await store.initialize();
   await store.updateNetwork({
     gitToken: "git-token-a",
-    ngrokAuthtoken: "token-a",
-    ngrokDomain: "bot.ngrok.app",
+    tunnelToken: "token-a",
+    publicDomain: "bot.example.com",
   });
   await store.createProject(project({ enabled: false }));
 
-  await store.updateNetwork({ gitToken: "", ngrokAuthtoken: "" });
+  await store.updateNetwork({ gitToken: "", tunnelToken: "" });
   await store.updateProject("orders-dev", { teams: { password: "", appId: APP_ID } });
   let settings = await store.get({ secrets: true });
-  assert.equal(settings.network.ngrokAuthtoken, "token-a");
+  assert.equal(settings.network.tunnelToken, "token-a");
   assert.equal(settings.network.gitToken, "git-token-a");
   assert.equal(settings.projects[0].teams.password, "teams-private-secret");
 
-  await store.updateNetwork({ gitToken: null, ngrokAuthtoken: null });
+  await store.updateNetwork({ gitToken: null, tunnelToken: null });
   await store.updateProject("orders-dev", { teams: { password: null } });
   settings = await store.get({ secrets: true });
-  assert.equal(settings.network.ngrokAuthtoken, "");
+  assert.equal(settings.network.tunnelToken, "");
   assert.equal(settings.network.gitToken, "");
   assert.equal(settings.projects[0].teams.password, "");
 });
@@ -184,6 +224,13 @@ test("활성 설정을 기존 repository runtime 형식으로 변환한다", () 
         entries: [{ source: "policy", path: "docs", readWhen: "항상", note: "정책" }],
       },
     },
+    promptSettings: {
+      helpText: DEFAULT_HELP_MESSAGE,
+      globalInstructions: "",
+      model: "gpt-5.6-luna",
+      reasoningEffort: "high",
+      projectHelpAppendix: "",
+    },
   }]);
 });
 
@@ -224,7 +271,7 @@ test("기존 정적 프로젝트와 Teams 환경을 첫 설정 파일로 가져�
   await store.initialize(() => migrated);
   const stored = await store.get({ secrets: true });
   assert.equal(stored.projects[0].teams.password, "legacy-teams-secret");
-  assert.equal(stored.network.ngrokAuthtoken, "legacy-ngrok-secret");
+  assert.equal(stored.network.tunnelToken, "legacy-ngrok-secret");
   assert.deepEqual(settingsProjects(stored)[0].service, "orders");
 
   await store.initialize(() => { throw new Error("must not replace existing settings"); });
@@ -258,13 +305,43 @@ test("손상 설정을 자동 덮어쓰지 않는다", async () => {
   assert.equal(await readFile(filePath, "utf8"), "{broken");
 });
 
+test("지원하지 않는 Luna minimal 추론 수준을 기본값으로 보정한다", () => {
+  const normalized = normalizeSettings({
+    ...settings([]),
+    promptSettings: {
+      helpText: DEFAULT_HELP_MESSAGE,
+      globalInstructions: "",
+      model: "gpt-5.6-luna",
+      reasoningEffort: "minimal",
+    },
+  });
+  assert.equal(normalized.promptSettings.model, "gpt-5.6-luna");
+  assert.equal(normalized.promptSettings.reasoningEffort, "high");
+  assert.deepEqual(reasoningEffortOptionsForModel("gpt-5.6-luna"), [
+    "low", "medium", "high", "xhigh", "max",
+  ]);
+  assert.deepEqual(reasoningEffortOptionsForModel("gpt-5.5"), [
+    "none", "low", "medium", "high", "xhigh",
+  ]);
+  const legacyMax = normalizeSettings({
+    ...settings([]),
+    promptSettings: {
+      helpText: DEFAULT_HELP_MESSAGE,
+      globalInstructions: "",
+      model: "gpt-5.5",
+      reasoningEffort: "max",
+    },
+  });
+  assert.equal(legacyMax.promptSettings.reasoningEffort, "high");
+});
+
 function settings(projects) {
   return {
     version: 1,
     network: {
       gitToken: "git-token",
-      ngrokDomain: "company.ngrok.app",
-      ngrokAuthtoken: "token",
+      publicDomain: "company.example.com",
+      tunnelToken: "token",
     },
     projects,
   };

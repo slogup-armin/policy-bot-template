@@ -101,7 +101,7 @@ Codex 실행 후 Teams 전송 결과는 `delivered` 또는 `delivery_failed`로 
 - Git credential
 - 첨부파일 binary
 
-Teams client secret과 ngrok authtoken은 SQLite가 아니라 mode `0600`의 `settings.json`에 저장한다. 이 파일은 암호화되지 않으므로 별도 secret volume과 접근 통제가 필요하다. 관리자 조회 응답은 secret 원문을 반환하지 않는다.
+Teams client secret과 선택적 터널 토큰은 SQLite가 아니라 mode `0600`의 `settings.json`에 저장한다. 이 파일은 암호화되지 않으므로 별도 secret volume과 접근 통제가 필요하다. 관리자 조회 응답은 secret 원문을 반환하지 않는다.
 
 Codex 인증과 thread 파일은 계정별 `CODEX_HOME`에 둔다. 첨부파일 지원 시 식별자와 접근 가능한 참조만 저장한다. 로그에는 질문·답변 원문을 중복 기록하지 않는다.
 
@@ -124,7 +124,7 @@ v3·v4 DB는 기존 row를 검증한 뒤 `teams_events`와 실행 상태를 추�
 
 - `src/sessions.mjs`는 계정 ID·상태·기본값, 대화별 고정 계정, 질문·실제 Codex 프롬프트·답변·근거·실행 상태, 당시 thread ID·basis, 현재 세션 매핑과 Teams event·시작 메시지 activity ID·전달 상태를 저장한다. v3·v4를 v8으로 순차 이관하고 `sessions.json`과 SQLite v1·v2 가져오기는 지원하지 않는다.
 - `src/codex.mjs`는 계정마다 SDK client를 캐시하고 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`을 분리한다. 전역 환경을 전환하지 않는다.
-- Teams listener는 활성 프로젝트에 지정된 계정의 `codex login status`와 sandbox를 시작 전에 확인한다.
+- Teams listener는 활성 프로젝트에 지정된 계정이 저장되어 있고 `ready`인지 시작 전에 확인한다. sandbox 제한은 실제 Codex 실행에 적용한다.
 - `codex-error-analyzer`의 `src/integrations/codex-accounts.mjs`는 계정별 홈 생성과 device login 흐름을 참고할 수 있다. 전역 활성 계정 방식은 대화별 고정에 맞지 않으므로 가져오지 않는다.
 - Teams 중복 event는 SQLite claim이 재시작 경계를 막는다. 메모리 dedupe는 hot cache다.
 - 관리자 웹은 SQLite 파일에 직접 연결하지 않고 Bot 백엔드를 사용한다.

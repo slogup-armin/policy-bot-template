@@ -134,7 +134,7 @@
 - 작업공간과 runtime secret 분리
 - health check와 graceful shutdown
 - dependency lockfile과 고정 image tag
-- 시작 전 Codex sandbox fail-closed preflight
+- 실행 중 Codex sandbox fail-closed 제한
 - 시작 전 계정별 Codex 로그인 상태 확인
 - `--ignore-user-config` runtime wrapper와 전용 `CODEX_HOME` 인증·thread 재사용
 - SIGTERM·SIGINT에서 새 요청 거부와 Git·Codex abort
@@ -174,7 +174,7 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 
 - `npm test`: 전체 52개 통과
 - 기본 계정 A→B 변경 후 기존 대화는 A thread 재개, 신규 대화는 B 사용 확인
-- 계정별 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`, client cache, 로그인 preflight 확인
+- 계정별 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`, client cache, `account/read` 인증 결과 저장 확인
 - 사용 불가 고정 계정의 자동 failover 금지와 실패 기록 확인
 - SQLite 재시작 재개, 성공·timeout·종료 실패 기록, 저장 실패 시 Codex 미호출 확인
 - 파일 권한 `0600`, 물리·논리 손상과 미지원 schema의 fail-closed 확인
@@ -193,14 +193,14 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 구현 범위:
 
 - `DATA_DIR/settings.json` 원자 저장, secret 마스킹, 기존 정적 설정 최초 1회 이전
-- 프로젝트 CRUD와 회사 공통 ngrok 값 입력
+- 프로젝트 CRUD와 회사 공통 공개 endpoint 값 입력
 - 프로젝트별 Teams App 자격 증명·고유 messaging endpoint
 - 프로젝트별 Codex 계정 선택과 무자동 전환
 - 여러 Teams App의 route 등록과 HTTP adapter 단일 lifecycle
 - 정책·backend·frontend source N개와 구조화된 읽기 가이드
 - 임시 shallow clone 기반 Git 확인과 tracked 파일·폴더 다중 선택
 - 선택 경로 실재·symlink 검증과 context hash 기반 thread 교체
-- setup health 200, Codex preflight 실패 repair health 503
+- setup health 200, Codex 계정 상태·배정 실패 repair health 503
 - 새 프로젝트 event key와 이전 key의 중복 호환
 
 2026-08-12 검증 결과:
@@ -211,13 +211,13 @@ SQLite는 단일 Bot 프로세스에서 사용한다. 여러 호스트나 replic
 - 기존 프로젝트 파일·Teams 환경의 최초 이전과 기존 `/api/messages`, `service/env` 보존 확인
 - Git 확인에서 일반 tracked 파일·상위 폴더만 반환하고 symlink 제외·임시 clone 정리·오류 비노출 확인
 - 읽기 가이드 prompt 반영, 선택 경로 검증, context 변경 시 thread 교체 확인
-- 실제 브라우저 시각 검증, private Git, ngrok tunnel, Teams E2E는 미실행
+- 실제 브라우저 시각 검증, private Git, 외부 ingress tunnel, Teams E2E는 미실행
 
 ## 이번 범위에서 제외
 
 - 정책 변경·commit·push
 - 기존 계정 ID 재로그인, 계정 삭제, 관리자 SSO·역할 분리
-- 설정 hot reload와 ngrok tunnel 자동 실행
+- 외부 ingress tunnel 자동 실행
 - Teams 전달 자동 retry와 관리자 수동 resend
 - RAG·vector database
 - Agents SDK·multi-agent handoff

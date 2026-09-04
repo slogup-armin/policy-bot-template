@@ -51,6 +51,7 @@
   });
   elements["conversation-dialog"].addEventListener("close", () => {
     conversationRequestId += 1;
+    currentConversation = null;
   });
 
   async function unlock(generation) {
@@ -325,6 +326,16 @@
         turn.codexPrompt || "Codex 실행 전에 종료되어 저장된 프롬프트가 없습니다.",
       ),
     );
+    if (turn.error) {
+      if (turn.errorDescription) {
+        const explanation = textBlock("상황 설명", turn.errorDescription);
+        explanation.classList.add("turn-error");
+        card.append(explanation);
+      }
+      const error = textBlock("원본 오류", turn.error);
+      error.classList.add("turn-error");
+      card.append(error);
+    }
     if (turn.answer) card.append(textBlock("최종 답변", turn.answer));
     if (turn.evidence) card.append(textBlock("근거", turn.evidence));
     return card;

@@ -144,11 +144,12 @@ test("다른 tenant, 빈 질문, 과대 질문만 Codex에 보내지 않는다",
 test("--help는 Codex와 시작 메시지 없이 사용법을 반환한다", async () => {
   const harness = createHarness({ qa: { ask: async () => ({ answer: "호출되면 안 됨" }) } });
 
-  assert.match(HELP_MESSAGE, /^\*\*Policy Bot 사용법\*\*/);
+  assert.match(HELP_MESSAGE, /^\*\*사용법\*\*/);
   assert.match(HELP_MESSAGE, /\*\*기본 질문\*\*/);
-  assert.match(HELP_MESSAGE, /- `@Policy Bot -f <질문>`/);
+  assert.match(HELP_MESSAGE, /- `@bot -f <질문>`/);
   assert.match(HELP_MESSAGE, /\*\*정책 커밋 검토 \(관리용\)\*\*/);
-  assert.match(HELP_MESSAGE, /- `@Policy Bot -c <commit SHA>`/);
+  assert.match(HELP_MESSAGE, /- `@bot -c <commit SHA>`/);
+  assert.doesNotMatch(HELP_MESSAGE, /@Policy Bot/);
   assert.doesNotMatch(HELP_MESSAGE, /입력 규칙/);
   assert.doesNotMatch(HELP_MESSAGE, / {4,}/);
 
@@ -160,6 +161,44 @@ test("--help는 Codex와 시작 메시지 없이 사용법을 반환한다", asy
   assert.deepEqual(harness.sent, [HELP_MESSAGE, HELP_MESSAGE]);
   assert.deepEqual(harness.proactive, []);
   assert.deepEqual(harness.deliveries, []);
+});
+
+test("관리자 저장 도움말과 prompt 설정을 Teams handler가 사용한다", async () => {
+  const harness = createHarness({
+    getPromptSettings: async () => ({
+      helpText: "**공통 도움말**",
+      projectHelpAppendix: "이 프로젝트 추가 안내",
+      globalInstructions: "결론부터 작성한다.",
+    }),
+  });
+
+  await harness.handler.handle(harness.context(activity({ text: "--help" })));
+  assert.equal(harness.sent[0], "**공통 도움말**\n\n**이 프로젝트 추가 안내**\n이 프로젝트 추가 안내");
+
+  await harness.handler.handle(harness.context(activity({ id: "101", text: "정책 질문" })));
+  await harness.handler.waitForIdle();
+  assert.equal(harness.calls[0].promptSettings.globalInstructions, "결론부터 작성한다.");
+  assert.equal(harness.calls[0].promptSettings.projectInstructions, undefined);
+});
+
+test("관리자 프로젝트 scope·계정·source 변경을 다음 질문부터 사용한다", async () => {
+  const harness = createHarness({
+    sourceNamesByRole: { policy: ["policy"], frontend: ["old-frontend"], backend: [] },
+    getPromptSettings: async () => ({
+      service: "changed-service",
+      env: "prod",
+      accountId: "changed-account",
+      sourceNamesByRole: { policy: ["policy"], frontend: ["new-frontend"], backend: [] },
+    }),
+  });
+
+  await harness.handler.handle(harness.context(activity({ text: "-f 화면 질문" })));
+  await harness.handler.waitForIdle();
+
+  assert.equal(harness.calls[0].service, "changed-service");
+  assert.equal(harness.calls[0].env, "prod");
+  assert.equal(harness.calls[0].accountId, "changed-account");
+  assert.deepEqual(harness.calls[0].sourceNames, ["policy", "new-frontend"]);
 });
 
 test("예약어 순서는 무관하고 Teams 원문과 Codex 질문을 분리한다", async () => {
@@ -322,6 +361,25 @@ test("내부 오류 내용은 사용자 응답과 로그에 노출하지 않는�
   assert.equal(harness.logs.join(" ").includes(secret), false);
 });
 
+test("알려진 Codex 오류는 Teams에 한국어 상황 설명을 덧붙인다", async () => {
+  const harness = createHarness({
+    qa: {
+      ask: async () => {
+        throw Object.assign(new Error("The operation was aborted"), {
+          name: "AbortError",
+          code: "ABORT_ERR",
+        });
+      },
+    },
+  });
+
+  await harness.handler.handle(harness.context(activity()));
+  await harness.handler.waitForIdle();
+
+  assert.match(harness.proactive[0].text, /응답 생성에 실패했습니다/);
+  assert.match(harness.proactive[0].text, /재배포·서버 재시작/);
+});
+
 test("답변 전송 실패는 오류 안내를 중복 전송하지 않고 실패로 기록한다", async () => {
   const harness = createHarness({
     sendProactively: async () => { throw new Error("Teams unavailable"); },
@@ -333,7 +391,7 @@ test("답변 전송 실패는 오류 안내를 중복 전송하지 않고 실패
   assert.equal(harness.proactive.length, 1);
   assert.equal(harness.proactive[0].text, "답");
   assert.equal(harness.deliveries[0].status, "delivery_failed");
-  assert.deepEqual(harness.logs, ["Teams reply failed"]);
+  assert.match(harness.logs[0], /^Teams reply failed: /);
 });
 
 test("전달 상태 저장 실패는 성공한 답변을 다시 보내지 않는다", async () => {
@@ -345,7 +403,7 @@ test("전달 상태 저장 실패는 성공한 답변을 다시 보내지 않는
   await harness.handler.waitForIdle();
 
   assert.equal(harness.proactive.length, 1);
-  assert.deepEqual(harness.logs, ["Teams delivery status failed"]);
+  assert.match(harness.logs[0], /^Teams delivery status failed: /);
 });
 
 test("영속 중복 판정은 Codex 답변과 전달을 다시 실행하지 않는다", async () => {
@@ -583,6 +641,7 @@ function createHarness({
   allowedUserIds = ["user-aad-1"],
   allowedTeamIds = [],
   sourceNamesByRole,
+  getPromptSettings = null,
   maxPending = 3,
 } = {}) {
   const calls = [];
@@ -604,6 +663,7 @@ function createHarness({
     sourceNamesByRole,
     allowedUserIds,
     allowedTeamIds,
+    getPromptSettings,
     proactiveSend: async (value) => {
       proactive.push(value);
       await sendProactively(value);

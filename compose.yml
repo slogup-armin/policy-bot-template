@@ -1,7 +1,7 @@
 services:
   policy-bot:
     build: .
-    image: policy-bot:0.1.0
+    image: ${POLICY_BOT_IMAGE:-policy-bot:0.1.0}
     init: true
     read_only: true
     security_opt:

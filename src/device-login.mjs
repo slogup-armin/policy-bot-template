@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { chmod, mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { codexEnvironment, verifyCodexLogin, verifyCodexSandbox } from "./codex.mjs";
+import { codexEnvironment } from "./codex.mjs";
 import { normalizeCodexAccountId } from "./accounts.mjs";
 
 const MAX_BUFFER_CHARS = 1024 * 1024;
@@ -21,8 +21,8 @@ function createDeviceLoginManager({
   sessions,
   codexScript = resolve("node_modules/@openai/codex/bin/codex.js"),
   spawnImpl = spawn,
-  verifyLogin = verifyCodexLogin,
-  verifySandbox = verifyCodexSandbox,
+  verifyLogin = null,
+  verifySandbox = null,
   loginTimeoutMs = 10 * 60_000,
   killGraceMs = 1_000,
 } = {}) {
@@ -150,9 +150,9 @@ function createDeviceLoginManager({
         if (session.status !== "verifying") return;
         stopChild(session);
         try {
-          await verifyLogin({ codexEnv: session.accountEnv });
+          if (verifyLogin) await verifyLogin({ codexEnv: session.accountEnv });
           if (session.status !== "verifying") return;
-          await verifySandbox({ dataDirectory, codexEnv: session.accountEnv });
+          if (verifySandbox) await verifySandbox({ dataDirectory, codexEnv: session.accountEnv });
           if (session.status !== "verifying") return;
           await sessions.setAccountStatus(session.accountId, "ready");
           if (session.status !== "verifying") {

@@ -31,13 +31,13 @@ flowchart LR
   A --> T
 ```
 
-- Teams webhook: 활성 프로젝트마다 `@microsoft/teams.apps` App과 `/api/messages/<project-name>` endpoint가 있다. App들은 회사 공통 ngrok tunnel과 HTTP adapter 하나를 공유한다. 각 앱은 tenant·대화 유형을 추가 검증하고 작업 시작 메시지를 먼저 보낸 뒤 완료 시 같은 메시지를 수정한다.
+- Teams webhook: 활성 프로젝트마다 `@microsoft/teams.apps` App과 `/api/messages/<project-name>` endpoint가 있다. App들은 회사 공통 ingress 터널과 HTTP adapter 하나를 공유한다. 각 앱은 tenant·대화 유형을 추가 검증하고 작업 시작 메시지를 먼저 보낸 뒤 완료 시 같은 메시지를 수정한다.
 - 질문 처리기: 프로젝트별 batch(동시 5개·대기 50개), `service/env`, Git 기준과 thread 생명주기를 결정한다.
 - Git 동기화: 앱 전용 clone을 `fetch`와 원격 추적 ref의 `merge --ff-only`로 최신화한다. 공통 Git 토큰은 원격 명령에만 askpass로 전달한다.
 - 세션 저장소: Codex 계정, Teams 대화·event claim·전달 상태, Codex thread, 조회 기준 commit을 연결한다.
 - Codex SDK: 대화에 고정된 계정 홈으로 세 저장소를 같은 읽기 전용 작업공간에서 탐색한다.
 - 관리자 웹: 별도 포트에서 프로젝트·네트워크 설정, Git 경로 선택, 계정과 대화를 관리한다. 기본은 loopback이며 내부 Host를 명시적으로 추가할 수 있다. bearer token은 선택 사항이다.
-- Device login: Codex app-server의 `chatgptDeviceCode` RPC를 사용하고 성공 후 로그인·sandbox 검증을 통과한 계정만 `ready`로 바꾼다.
+- Device login: Codex app-server의 `chatgptDeviceCode` RPC를 사용하고 성공 후 `account/read` 결과를 저장한 계정을 `ready`로 바꾼다.
 
 Agents SDK와 Codex MCP server는 첫 버전에 넣지 않는다. 단일 Codex 역할로 충분하다.
 
@@ -56,7 +56,7 @@ DATA_DIR/
 └── sessions.sqlite
 ```
 
-`settings.json`은 프로젝트 설정과 Teams·ngrok secret을 담고, `sessions.sqlite`는 계정·대화·실행 상태를 담는다. `scope-id`는 정규화한 `service/env`와 policy·repository의 URL·branch identity를 포함한 해시다. Git source 설정이 바뀌면 기존 clone과 섞지 않고 새 scope를 자동 사용한다. 사용자 입력을 경로에 직접 넣지 않는다. Git credential과 `.env`는 작업공간에 두지 않는다.
+`settings.json`은 프로젝트 설정과 Teams·선택적 ingress secret을 담고, `sessions.sqlite`는 계정·대화·실행 상태를 담는다. `scope-id`는 정규화한 `service/env`와 policy·repository의 URL·branch identity를 포함한 해시다. Git source 설정이 바뀌면 기존 clone과 섞지 않고 새 scope를 자동 사용한다. 사용자 입력을 경로에 직접 넣지 않는다. Git credential과 `.env`는 작업공간에 두지 않는다.
 
 Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신 권한을 가지지만 Codex turn은 전용 permission profile에서 workspace root 읽기만 허용한다. root·임시 디렉터리는 거부하고 network, approval, apps, hooks, memories, multi-agent를 끈다.
 
@@ -91,7 +91,7 @@ Codex의 `cwd`는 `<scope-id>` 디렉터리다. Bot 프로세스는 clone 갱신
 
 Bot의 SQLite schema v8에는 계정 ID·상태·기본값, 대화의 `service/env/conversationId`와 고정 계정, Teams 질문·실제 Codex 프롬프트·답변·근거, `queued/processing/succeeded/failed/interrupted` 실행 상태, 당시 thread ID·basis, 현재 세션 매핑, Teams event claim·작업 시작 메시지 activity ID·전달 상태를 둔다. 인증정보와 Teams 원본 event 식별자 묶음은 저장하지 않는다. v3·v4는 실행 상태와 `teams_events`를 v5로 이관한 뒤 v6에서 `codex_prompt`, v7에서 `evidence`, v8에서 시작 메시지 activity ID를 추가하고, v1·v2는 거부한다. Codex SDK도 thread 재개를 위해 질문·답변 기록을 계정별 `CODEX_HOME`에 별도로 보존한다.
 
-관리자 웹은 프로젝트 CRUD와 전용 Codex 계정 선택, Teams·ngrok 설정, Git tracked 경로 선택, 계정 추가, `ready/draining`, 기본 계정, 대화 목록·원문과 `pending/delivered/delivery_failed` 전달 상태 조회를 제공한다. 대화는 운영실 요약과 `/admin/conversations` 전용 화면에서 프로젝트별로 필터링할 수 있다. 기존 ID 재로그인과 계정 삭제는 다음 범위다. 프로젝트 계약은 [프로젝트별 관리자 설정](project-settings.md), 계정 전환은 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
+관리자 웹은 프로젝트 CRUD와 전용 Codex 계정 선택, Teams·공개 endpoint 설정, Git tracked 경로 선택, 계정 추가, `ready/draining`, 기본 계정, 대화 목록·원문과 `pending/delivered/delivery_failed` 전달 상태 조회를 제공한다. 대화는 운영실 요약과 `/admin/conversations` 전용 화면에서 프로젝트별로 필터링할 수 있다. 기존 ID 재로그인과 계정 삭제는 다음 범위다. 프로젝트 계약은 [프로젝트별 관리자 설정](project-settings.md), 계정 전환은 [다계정과 대화 저장 플로우](multi-account-conversation-storage.md)에 둔다.
 
 ## 답변 규칙
 
@@ -113,7 +113,7 @@ Codex 응답은 `answer` 문자열과 `evidence` 배열을 가진 JSON 객체로
 
 - Teams single-tenant 인증 후 같은 tenant의 사용자를 허용한다.
 - Codex sandbox는 workspace read-only, 그 밖의 root·임시 경로 거부, network disabled, approval 불가로 고정한다.
-- Teams listener를 열기 전에 활성 프로젝트에 지정된 계정의 로그인 상태를 확인한다. 각 계정에 network disabled sandbox 설정을 적용하고 workspace 읽기 허용과 workspace 쓰기·계정 홈 읽기 차단을 검사한다.
+- Teams listener를 열기 전에 활성 프로젝트에 지정된 계정이 저장되어 있고 `ready`인지 확인한다. 실제 Codex 실행에는 각 계정에 network disabled sandbox 설정을 적용하고 workspace 읽기만 허용한다.
 - runtime wrapper는 `codex exec --ignore-user-config`를 강제한다. file credential store와 계정별 `HOME/CODEX_HOME/CODEX_SQLITE_HOME`을 사용하며 사용자 config는 읽지 않는다.
 - clone에는 tracked source만 존재하게 하고 runtime secret을 만들지 않는다.
 - Git 자격 증명은 작업공간 밖의 전용 credential helper로 제공한다.

@@ -3,7 +3,8 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { normalizeCodexAccountId } from "./accounts.mjs";
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
+const MAX_ERROR_MESSAGE_LENGTH = 4_000;
 const ACCOUNT_STATUSES = new Set(["ready", "draining", "reauth_required", "disabled"]);
 const DELIVERY_STATUSES = new Set(["pending", "delivered", "delivery_failed"]);
 const EXECUTION_STATUSES = new Set(["queued", "processing", "succeeded", "failed", "interrupted"]);
@@ -167,7 +168,9 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
     const session = succeeded ? normalizeSession(value.session) : null;
     const answer = succeeded ? requiredText(value.answer, "answer") : null;
     const evidence = succeeded ? optionalText(value?.evidence, "evidence") : null;
-    if (!succeeded && (value?.answer !== undefined || value?.evidence !== undefined)) {
+    const errorMessage = succeeded ? null : optionalErrorMessage(value?.error);
+    if ((succeeded && value?.error !== undefined)
+      || (!succeeded && (value?.answer !== undefined || value?.evidence !== undefined))) {
       throw new TypeError("invalid failed turn");
     }
 
@@ -179,13 +182,14 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
         if (!turn) throw new TypeError("invalid turn state");
         if (succeeded) upsertSession(db, turn.session_key, session);
         const result = db.prepare(`UPDATE turns SET
-            status = ?, execution_status = ?, answer = ?, evidence = ?, thread_id = ?, basis_json = ?, completed_at = ?
+            status = ?, execution_status = ?, answer = ?, evidence = ?, error_message = ?, thread_id = ?, basis_json = ?, completed_at = ?
           WHERE id = ? AND status = 'pending'`)
           .run(
             succeeded ? "succeeded" : "failed",
             succeeded ? "succeeded" : "failed",
             answer,
             evidence,
+            errorMessage,
             session?.threadId ?? null,
             session?.basis === null || session === null ? null : JSON.stringify(session.basis),
             completedAt,
@@ -367,7 +371,8 @@ function createSessionStore({ filePath, defaultAccountId = "default" }) {
       if (!row) return null;
       const conversation = conversationFromRow(row);
       const rows = db.prepare(`SELECT t.id, t.status, t.execution_status, t.question, t.codex_prompt,
-          t.answer, t.evidence, t.thread_id, t.basis_json, t.created_at, t.completed_at, e.delivery_status
+          t.answer, t.evidence, t.error_message, t.thread_id, t.basis_json, t.created_at, t.completed_at,
+          e.delivery_status
         FROM turns t LEFT JOIN teams_events e ON e.turn_id = t.id
         WHERE t.session_key = ? AND (? IS NULL OR t.id < ?)
         ORDER BY t.id DESC LIMIT ?`)
@@ -466,6 +471,7 @@ function initializeSchema(database, defaultAccountId) {
       includeExecutionStatus: false,
       includeCodexPrompt: false,
       includeEvidence: false,
+      includeErrorMessage: false,
     });
     transaction(database, () => {
       createTeamsEventsSchema(database);
@@ -495,6 +501,7 @@ function initializeSchema(database, defaultAccountId) {
       const hasEvidence = database.prepare("PRAGMA table_info(turns)").all()
         .some(({ name }) => name === "evidence");
       if (!hasEvidence) database.exec("ALTER TABLE turns ADD COLUMN evidence TEXT");
+      addTurnErrorColumn(database);
       addTeamsAckActivityColumn(database);
       database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     });
@@ -505,6 +512,7 @@ function initializeSchema(database, defaultAccountId) {
       const hasEvidence = database.prepare("PRAGMA table_info(turns)").all()
         .some(({ name }) => name === "evidence");
       if (!hasEvidence) database.exec("ALTER TABLE turns ADD COLUMN evidence TEXT");
+      addTurnErrorColumn(database);
       addTeamsAckActivityColumn(database);
       database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     });
@@ -512,7 +520,15 @@ function initializeSchema(database, defaultAccountId) {
   }
   if (version === 7) {
     transaction(database, () => {
+      addTurnErrorColumn(database);
       addTeamsAckActivityColumn(database);
+      database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    });
+    return;
+  }
+  if (version === 8) {
+    transaction(database, () => {
+      addTurnErrorColumn(database);
       database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     });
     return;
@@ -563,17 +579,22 @@ function initializeSchema(database, defaultAccountId) {
       codex_prompt TEXT,
       answer TEXT,
       evidence TEXT,
+      error_message TEXT,
       thread_id TEXT CHECK(thread_id IS NULL OR length(thread_id) BETWEEN 1 AND 200),
       basis_json TEXT CHECK(basis_json IS NULL OR json_valid(basis_json)),
       created_at TEXT NOT NULL CHECK(length(created_at) > 0),
       completed_at TEXT,
       CHECK(
         (status = 'pending' AND execution_status IN ('queued', 'processing', 'interrupted')
-          AND answer IS NULL AND evidence IS NULL AND thread_id IS NULL AND basis_json IS NULL AND completed_at IS NULL)
+          AND answer IS NULL AND evidence IS NULL AND error_message IS NULL
+          AND thread_id IS NULL AND basis_json IS NULL AND completed_at IS NULL)
         OR (status = 'succeeded' AND execution_status = 'succeeded'
-          AND length(answer) > 0 AND thread_id IS NOT NULL AND completed_at IS NOT NULL)
+          AND length(answer) > 0
+          AND error_message IS NULL AND thread_id IS NOT NULL AND completed_at IS NOT NULL)
         OR (status = 'failed' AND execution_status = 'failed'
-          AND answer IS NULL AND evidence IS NULL AND thread_id IS NULL AND basis_json IS NULL AND completed_at IS NOT NULL)
+          AND answer IS NULL AND evidence IS NULL
+          AND (error_message IS NULL OR length(error_message) > 0)
+          AND thread_id IS NULL AND basis_json IS NULL AND completed_at IS NOT NULL)
       )
     ) STRICT;
     CREATE INDEX turns_session_id ON turns(session_key, id);`);
@@ -605,11 +626,18 @@ function addTeamsAckActivityColumn(database) {
   if (!hasActivityId) database.exec("ALTER TABLE teams_events ADD COLUMN ack_activity_id TEXT");
 }
 
+function addTurnErrorColumn(database) {
+  const hasError = database.prepare("PRAGMA table_info(turns)").all()
+    .some(({ name }) => name === "error_message");
+  if (!hasError) database.exec("ALTER TABLE turns ADD COLUMN error_message TEXT");
+}
+
 function validateRows(database, {
   includeTeamsEvents = true,
   includeExecutionStatus = true,
   includeCodexPrompt = true,
   includeEvidence = true,
+  includeErrorMessage = true,
 } = {}) {
   const accounts = database.prepare(`SELECT account_id, status, is_default, created_at, updated_at
     FROM accounts ORDER BY account_id`).all().map(accountFromRow);
@@ -633,7 +661,8 @@ function validateRows(database, {
   const executionColumn = includeExecutionStatus ? "execution_status, " : "";
   const promptColumn = includeCodexPrompt ? "codex_prompt, " : "";
   const evidenceColumn = includeEvidence ? "evidence, " : "";
-  for (const row of database.prepare(`SELECT id, status, ${executionColumn}question, ${promptColumn}answer, ${evidenceColumn}thread_id,
+  const errorColumn = includeErrorMessage ? "error_message, " : "";
+  for (const row of database.prepare(`SELECT id, status, ${executionColumn}question, ${promptColumn}answer, ${evidenceColumn}${errorColumn}thread_id,
       basis_json, created_at, completed_at FROM turns`).all()) {
     turnFromRow({
       ...row,
@@ -746,6 +775,9 @@ function turnFromRow(row) {
   const evidence = row.evidence === undefined || row.evidence === null
     ? null
     : requiredText(row.evidence, "evidence");
+  const error = row.error_message === undefined || row.error_message === null
+    ? null
+    : requiredText(row.error_message, "error", MAX_ERROR_MESSAGE_LENGTH);
   const threadId = row.thread_id === null ? null : normalizeThreadId(row.thread_id);
   const basis = row.basis_json === null ? null : normalizeBasis(JSON.parse(row.basis_json));
   const createdAt = normalizeTimestamp(row.created_at);
@@ -755,9 +787,11 @@ function turnFromRow(row) {
     : undefined;
   if ((row.status === "pending"
       && (!["queued", "processing", "interrupted"].includes(executionStatus)
-        || answer !== null || evidence !== null || threadId !== null || basis !== null || completedAt !== null))
+        || answer !== null || evidence !== null || error !== null
+        || threadId !== null || basis !== null || completedAt !== null))
     || (row.status === "succeeded"
-      && (executionStatus !== "succeeded" || answer === null || threadId === null || completedAt === null))
+      && (executionStatus !== "succeeded" || answer === null || error !== null
+        || threadId === null || completedAt === null))
     || (row.status === "failed"
       && (executionStatus !== "failed"
         || answer !== null || evidence !== null || threadId !== null || basis !== null || completedAt === null))) {
@@ -771,6 +805,7 @@ function turnFromRow(row) {
     codexPrompt,
     answer,
     evidence,
+    error,
     threadId,
     basis,
     createdAt,
@@ -784,6 +819,7 @@ function conversationTurnFromRow(row) {
   const split = turn.answer === null
     ? { answer: null, evidence: null }
     : splitAnswerEvidence(turn.answer);
+  const description = turn.error ? errorExplanation(turn.error) : null;
   return {
     id: turn.id,
     status: turn.status,
@@ -791,6 +827,10 @@ function conversationTurnFromRow(row) {
     codexPrompt: turn.codexPrompt,
     answer: split.answer,
     evidence: turn.evidence || split.evidence,
+    error: turn.error,
+    ...(description
+      ? { errorDescription: description }
+      : {}),
     deliveryStatus: turn.deliveryStatus,
     createdAt: turn.createdAt,
     completedAt: turn.completedAt,
@@ -964,6 +1004,63 @@ function optionalText(value, name, maxLength = Infinity) {
   return requiredText(value, name, maxLength);
 }
 
+function optionalErrorMessage(value) {
+  if (value === undefined || value === null || value === "") return null;
+  return safeErrorDetail(value);
+}
+
+function safeErrorDetail(error) {
+  const name = String(error?.name || "").trim().replace(/\s+/g, " ").slice(0, 80);
+  const code = String(error?.code || "").trim().replace(/\s+/g, " ").slice(0, 80);
+  const exitCode = Number.isInteger(error?.exitCode) ? String(error.exitCode) : "";
+  const signal = String(error?.signal || "").trim().replace(/\s+/g, " ").slice(0, 40);
+  const raw = error instanceof Error
+    ? error.message
+    : error?.message || error?.stderrTail || error?.stdoutTail || error;
+  let message = String(raw || "unknown error").replace(/\s+/g, " ").trim();
+  message = redactSensitiveText(message);
+  const parts = [];
+  if (name) parts.push(`name=${name}`);
+  if (code) parts.push(`code=${code}`);
+  if (exitCode) parts.push(`exitCode=${exitCode}`);
+  if (signal) parts.push(`signal=${signal}`);
+  if (message) parts.push(`message=${message}`);
+  return parts.join(" ").slice(0, MAX_ERROR_MESSAGE_LENGTH) || "unknown error";
+}
+
+const ERROR_EXPLANATIONS = [
+  [/(?:name=AbortError\b|code=ABORT_ERR\b)/i,
+    "실행 중인 작업이 중단되었습니다. 재배포·서버 재시작 중이었다면 정상적인 종료 과정에서 발생할 수 있습니다."],
+  [/name=CodexTimeoutError\b|Codex timed out/i,
+    "Codex 응답이 제한 시간(30분) 안에 완료되지 않아 중단되었습니다."],
+  [/unsupported_value|reasoning\.effort/i,
+    "선택한 모델이 해당 추론 수준을 지원하지 않습니다. 모델별 지원 목록을 확인하세요."],
+  [/QUEUE_FULL|QueueFullError|project queue is full/i,
+    "동시에 처리 중인 질문이 많아 대기열이 가득 찼습니다. 잠시 후 다시 시도하세요."],
+  [/Codex account is (?:not authenticated|unavailable)|authentication.*(?:failed|error)|login.*failed/i,
+    "Codex 계정이 인증되지 않았거나 사용할 수 없습니다. 관리자에서 계정 상태를 확인하세요."],
+  [/RepositorySyncError|REPOSITORY_SYNC_FAILED|repository synchronization failed/i,
+    "정책·코드 저장소를 동기화하지 못했습니다. 저장소 설정과 접근 권한을 확인하세요."],
+  [/SessionStoreError|session storage unavailable/i,
+    "대화 기록 저장소를 읽거나 쓰지 못했습니다. 관리자 로그를 확인하세요."],
+  [/invalid structured response|empty response/i,
+    "Codex가 약속된 응답 형식(JSON)으로 답변하지 않았습니다."],
+];
+
+function errorExplanation(error) {
+  const detail = typeof error === "string" ? error : safeErrorDetail(error);
+  return ERROR_EXPLANATIONS.find(([pattern]) => pattern.test(detail))?.[1] || null;
+}
+
+function redactSensitiveText(value) {
+  return String(value)
+    .replace(/\b(?:authorization|cookie)\s*:\s*\S+(?:\s+\S+)?/gi, "[redacted]")
+    .replace(/\b(?:bearer|basic)\s+\S+/gi, "[redacted]")
+    .replace(/\S*(?:token|secret|password|api[_-]?key|authorization|cookie)\S*/gi, "[redacted]")
+    .replace(/\S*auth\.json\S*/gi, "[redacted-auth-path]")
+    .replace(/\b(CODEX_HOME|CODEX_SQLITE_HOME|CLIENT_SECRET|ACCESS_TOKEN|REFRESH_TOKEN)=\S+/gi, "$1=[redacted]");
+}
+
 function normalizeTimestamp(value) {
   const timestamp = String(value || "").trim();
   if (!Number.isFinite(Date.parse(timestamp))) throw new TypeError("invalid timestamp");
@@ -1006,4 +1103,4 @@ function storageError(message, error) {
   return error instanceof SessionStoreError ? error : new SessionStoreError(message, error);
 }
 
-export { SessionStoreError, createSessionStore };
+export { SessionStoreError, createSessionStore, errorExplanation, safeErrorDetail };

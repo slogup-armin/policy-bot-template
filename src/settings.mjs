@@ -3,6 +3,14 @@ import { constants } from "node:fs";
 import { chmod, mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { normalizeCodexAccountId } from "./accounts.mjs";
+import {
+  CODEX_MODEL_OPTIONS,
+  DEFAULT_CODEX_MODEL,
+  DEFAULT_CODEX_REASONING_EFFORT,
+  DEFAULT_HELP_MESSAGE,
+  MAX_PROMPT_TEXT_BYTES,
+  normalizeCodexReasoningEffort,
+} from "./prompt-settings.mjs";
 import { normalizeRepository } from "./repositories.mjs";
 
 const SETTINGS_VERSION = 1;
@@ -12,7 +20,13 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-
 const SOURCE_ROLES = new Set(["policy", "backend", "frontend"]);
 const EMPTY_SETTINGS = Object.freeze({
   version: SETTINGS_VERSION,
-  network: Object.freeze({ gitToken: "", ngrokDomain: "", ngrokAuthtoken: "" }),
+  network: Object.freeze({ gitToken: "", publicDomain: "", tunnelToken: "" }),
+  promptSettings: Object.freeze({
+    helpText: DEFAULT_HELP_MESSAGE,
+    globalInstructions: "",
+    model: DEFAULT_CODEX_MODEL,
+    reasoningEffort: DEFAULT_CODEX_REASONING_EFFORT,
+  }),
   projects: Object.freeze([]),
 });
 
@@ -65,8 +79,17 @@ function createSettingsStore({ filePath }) {
       const network = mergeNetwork(current.network, patch);
       const next = normalizeSettings({ ...current, network });
       await writeSettings(filePath, next);
-      restartRequired = true;
       return publicSettings(next).network;
+    });
+  }
+
+  async function updatePromptSettings(patch) {
+    return serialize(async () => {
+      const current = await existingSettings(filePath);
+      const promptSettings = mergePromptSettings(current.promptSettings, patch);
+      const next = normalizeSettings({ ...current, promptSettings });
+      await writeSettings(filePath, next);
+      return structuredClone(next.promptSettings);
     });
   }
 
@@ -92,13 +115,14 @@ function createSettingsStore({ filePath }) {
       const current = await existingSettings(filePath);
       const index = current.projects.findIndex((project) => project.id === id);
       if (index < 0) throw new SettingsError("NOT_FOUND", "project not found");
-      const project = normalizeProject(mergeProject(current.projects[index], patch));
+      const currentProject = current.projects[index];
+      const project = normalizeProject(mergeProject(currentProject, patch));
       if (project.id !== id) throw new SettingsError("INVALID", "project ID cannot be changed");
       const projects = [...current.projects];
       projects[index] = project;
       const next = normalizeSettings({ ...current, projects });
       await writeSettings(filePath, next);
-      restartRequired = true;
+      if (projectNeedsRestart(currentProject, project)) restartRequired = true;
       return publicProject(project, current.network, restartRequired);
     });
   }
@@ -122,7 +146,15 @@ function createSettingsStore({ filePath }) {
     return result;
   }
 
-  return { createProject, deleteProject, get, initialize, updateNetwork, updateProject };
+  return {
+    createProject,
+    deleteProject,
+    get,
+    initialize,
+    updateNetwork,
+    updateProject,
+    updatePromptSettings,
+  };
 }
 
 function normalizeSettings(value) {
@@ -131,6 +163,7 @@ function normalizeSettings(value) {
     throw new SettingsError("INVALID", "settings must have version 1, network, and projects");
   }
   const network = normalizeNetwork(value.network);
+  const promptSettings = normalizePromptSettings(value.promptSettings);
   const projects = value.projects.map((project) => normalizeProject(project));
   const ids = new Set();
   const appIds = new Set();
@@ -154,15 +187,53 @@ function normalizeSettings(value) {
       appIds.add(appId);
     }
   }
-  return { version: SETTINGS_VERSION, network, projects };
+  return { version: SETTINGS_VERSION, network, promptSettings, projects };
 }
 
 function normalizeNetwork(value) {
   if (!isObject(value)) throw new SettingsError("INVALID", "network settings are invalid");
+  const configuredDomain = value.publicDomain === undefined
+    ? value.ngrokDomain
+    : value.publicDomain;
+  const configuredToken = value.tunnelToken === undefined
+    ? value.ngrokAuthtoken
+    : value.tunnelToken;
   return {
     gitToken: secret(value.gitToken, "Git token"),
-    ngrokDomain: domain(value.ngrokDomain),
-    ngrokAuthtoken: secret(value.ngrokAuthtoken, "NGROK_AUTHTOKEN"),
+    publicDomain: domain(configuredDomain),
+    tunnelToken: secret(configuredToken, "TUNNEL_TOKEN"),
+  };
+}
+
+function normalizePromptSettings(value) {
+  if (value === undefined) {
+    return {
+      helpText: DEFAULT_HELP_MESSAGE,
+      globalInstructions: "",
+      model: DEFAULT_CODEX_MODEL,
+      reasoningEffort: DEFAULT_CODEX_REASONING_EFFORT,
+    };
+  }
+  if (!isObject(value)) throw new SettingsError("INVALID", "prompt settings are invalid");
+  const model = value.model === undefined ? DEFAULT_CODEX_MODEL : String(value.model || "").trim();
+  if (!CODEX_MODEL_OPTIONS.includes(model)) {
+    throw new SettingsError("INVALID", "Codex model is invalid");
+  }
+  const reasoningEffort = normalizeCodexReasoningEffort(
+    value.reasoningEffort,
+    model,
+  );
+  return {
+    helpText: value.helpText === undefined
+      ? DEFAULT_HELP_MESSAGE
+      : requiredText(value.helpText, "help text", MAX_PROMPT_TEXT_BYTES),
+    globalInstructions: optionalText(
+      value.globalInstructions,
+      "global AI instructions",
+      MAX_PROMPT_TEXT_BYTES,
+    ),
+    model,
+    reasoningEffort,
   };
 }
 
@@ -188,6 +259,7 @@ function normalizeProject(value) {
   const messagingPath = normalizeMessagingPath(value.messagingPath, id);
   const sources = normalizeSources(value.sources);
   const readingGuide = normalizeReadingGuide(value.readingGuide, sources);
+  const helpAppendix = optionalText(value.helpAppendix, "project help appendix", MAX_PROMPT_TEXT_BYTES);
   if (value.enabled) {
     if (!codexAccountId) {
       throw new SettingsError("INVALID", "enabled project requires a Codex account");
@@ -210,6 +282,7 @@ function normalizeProject(value) {
     teams,
     sources,
     readingGuide,
+    helpAppendix,
   };
 }
 
@@ -298,7 +371,8 @@ function normalizeReadingGuide(value, sources) {
 }
 
 function settingsProjects(value) {
-  return normalizeSettings(value).projects
+  const normalized = normalizeSettings(value);
+  return normalized.projects
     .filter(({ enabled }) => enabled)
     .map((project) => {
       const policy = project.sources.find(({ name }) => name === "policy");
@@ -313,6 +387,13 @@ function settingsProjects(value) {
         context: {
           sources: project.sources.map(({ name, role }) => ({ name, role })),
           readingGuide: project.readingGuide,
+        },
+        promptSettings: {
+          helpText: normalized.promptSettings.helpText,
+          globalInstructions: normalized.promptSettings.globalInstructions,
+          model: normalized.promptSettings.model,
+          reasoningEffort: normalized.promptSettings.reasoningEffort,
+          projectHelpAppendix: project.helpAppendix,
         },
       };
     });
@@ -382,8 +463,8 @@ function settingsFromLegacyProjects(projects, source = {}) {
     version: SETTINGS_VERSION,
     network: {
       gitToken: firstValue(source.POLICY_BOT_GIT_TOKEN),
-      ngrokDomain: firstValue(source.NGROK_DOMAIN),
-      ngrokAuthtoken: firstValue(source.NGROK_AUTHTOKEN),
+      publicDomain: firstValue(source.PUBLIC_DOMAIN, source.NGROK_DOMAIN),
+      tunnelToken: firstValue(source.TUNNEL_TOKEN, source.NGROK_AUTHTOKEN),
     },
     projects: migrated,
   });
@@ -424,9 +505,19 @@ function mergeNetwork(current, patch) {
     : value === null ? "" : value;
   return {
     gitToken: preserveSecret(patch.gitToken, current.gitToken),
-    ngrokDomain: patch.ngrokDomain === undefined ? current.ngrokDomain : patch.ngrokDomain,
-    ngrokAuthtoken: preserveSecret(patch.ngrokAuthtoken, current.ngrokAuthtoken),
+    publicDomain: patch.publicDomain === undefined
+      ? patch.ngrokDomain === undefined ? current.publicDomain : patch.ngrokDomain
+      : patch.publicDomain,
+    tunnelToken: preserveSecret(
+      patch.tunnelToken === undefined ? patch.ngrokAuthtoken : patch.tunnelToken,
+      current.tunnelToken,
+    ),
   };
+}
+
+function mergePromptSettings(current, patch) {
+  if (!isObject(patch)) throw new SettingsError("INVALID", "prompt settings patch is invalid");
+  return { ...current, ...patch };
 }
 
 function mergeProject(current, patch) {
@@ -436,13 +527,32 @@ function mergeProject(current, patch) {
   const password = teamsPatch.password === "" || teamsPatch.password === undefined
     ? current.teams.password
     : teamsPatch.password === null ? "" : teamsPatch.password;
+  const readingGuidePatch = patch.readingGuide;
+  if (readingGuidePatch !== undefined && !isObject(readingGuidePatch)) {
+    throw new SettingsError("INVALID", "reading guide patch is invalid");
+  }
   return {
     ...current,
     ...patch,
     teams: { ...current.teams, ...teamsPatch, password },
     sources: patch.sources === undefined ? current.sources : patch.sources,
-    readingGuide: patch.readingGuide === undefined ? current.readingGuide : patch.readingGuide,
+    readingGuide: readingGuidePatch === undefined
+      ? current.readingGuide
+      : { ...current.readingGuide, ...readingGuidePatch },
   };
+}
+
+function projectNeedsRestart(left, right) {
+  const runtimeProject = (project) => ({
+    enabled: project.enabled,
+    messagingPath: project.messagingPath,
+    teams: {
+      appId: project.teams.appId,
+      password: project.teams.password,
+      tenantId: project.teams.tenantId,
+    },
+  });
+  return JSON.stringify(runtimeProject(left)) !== JSON.stringify(runtimeProject(right));
 }
 
 function publicSettings(settings, restartRequired = false) {
@@ -450,9 +560,10 @@ function publicSettings(settings, restartRequired = false) {
     version: settings.version,
     network: {
       gitTokenConfigured: Boolean(settings.network.gitToken),
-      ngrokDomain: settings.network.ngrokDomain,
-      ngrokAuthtokenConfigured: Boolean(settings.network.ngrokAuthtoken),
+      publicDomain: settings.network.publicDomain,
+      tunnelTokenConfigured: Boolean(settings.network.tunnelToken),
     },
+    promptSettings: settings.promptSettings,
     projects: settings.projects.map((project) => (
       publicProject(project, settings.network, restartRequired)
     )),
@@ -462,7 +573,7 @@ function publicSettings(settings, restartRequired = false) {
 
 function publicProject(project, network, restartRequired = false) {
   const { password, ...teams } = project.teams;
-  const host = network.ngrokDomain;
+  const host = network.publicDomain;
   return {
     ...project,
     teams: { ...teams, passwordConfigured: Boolean(password) },
@@ -517,7 +628,7 @@ function domain(value) {
     if (url.host !== normalized || url.hostname !== normalized || url.pathname !== "/"
       || url.username || url.password || !url.hostname.includes(".")) throw new Error();
   } catch {
-    throw new SettingsError("INVALID", "NGROK_DOMAIN must be a hostname with optional https scheme");
+    throw new SettingsError("INVALID", "PUBLIC_DOMAIN must be a hostname with optional https scheme");
   }
   return normalized;
 }

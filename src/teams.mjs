@@ -11,38 +11,15 @@ import {
   settingsFromLegacyProjects,
   settingsProjects,
 } from "./settings.mjs";
+import { DEFAULT_HELP_MESSAGE, helpMessage } from "./prompt-settings.mjs";
+import { errorExplanation, safeErrorDetail } from "./sessions.mjs";
 
 const BUSY_MESSAGE = "현재 처리 중인 질문이 많습니다. 잠시 후 다시 시도해 주세요.";
 const EMPTY_MESSAGE = "질문을 입력해 주세요.";
 const ERROR_MESSAGE = "응답 생성에 실패했습니다.";
 const START_MESSAGE = "확인했습니다. 답변 준비 중입니다…";
 const LARGE_MESSAGE = "질문이 너무 깁니다.";
-const HELP_MESSAGE = [
-  "**Policy Bot 사용법**",
-  "",
-  "**기본 질문**",
-  "- `@Policy Bot --help`",
-  "  이 도움말을 표시합니다.",
-  "- `@Policy Bot <질문>`",
-  "  정책서를 기준으로 정책과 동작을 설명합니다.",
-  "",
-  "**코드 함께 확인**",
-  "- `@Policy Bot -f <질문>`",
-  "  정책서와 frontend 로직을 함께 확인합니다.",
-  "- `@Policy Bot -b <질문>`",
-  "  정책서와 backend 로직을 함께 확인합니다.",
-  "- `@Policy Bot -f -b <질문>`",
-  "  정책서와 frontend·backend 로직을 함께 확인합니다.",
-  "",
-  "**정책 커밋 검토 (관리용)**",
-  "- `@Policy Bot -c <commit SHA>`",
-  "  해당 정책 커밋의 변경 내용을 정리합니다.",
-  "- `@Policy Bot -c <commit SHA> <질문>`",
-  "  해당 정책 커밋을 기준으로 질문에 답합니다.",
-  "",
-  "**질문 예시**",
-  "- `@Policy Bot 회원가입 정책과 현재 동작이 어떻게 연결되는지 설명해줘`",
-].join("\n");
+const HELP_MESSAGE = DEFAULT_HELP_MESSAGE;
 const UNKNOWN_FLAG_MESSAGE = (flag) => (
   `지원하지 않는 플래그입니다: ${flag}\n사용법은 --help를 입력하세요.`
 );
@@ -69,6 +46,7 @@ function createTeamsMessageHandler({
   maxPending = MAX_PENDING,
   dedupeTtlMs = 10 * 60_000,
   maxDedupeEntries = 1_000,
+  getPromptSettings = null,
   now = Date.now,
   logError = (message) => console.error(message),
 }) {
@@ -102,9 +80,21 @@ function createTeamsMessageHandler({
     if (!message) return send(EMPTY_MESSAGE);
     if (Buffer.byteLength(message, "utf8") > MAX_MESSAGE_BYTES) return send(LARGE_MESSAGE);
     const command = parseReservedMessage(message);
-    if (command.kind === "help") return send(HELP_MESSAGE);
     if (command.kind === "error") return send(command.message);
-    const selected = sourceNamesForRoles(command.roles, normalizedSourceNamesByRole);
+    let promptSettings = null;
+    try {
+      promptSettings = typeof getPromptSettings === "function" ? await getPromptSettings() : null;
+    } catch (error) {
+      logError(`Teams prompt settings failed: ${safeErrorDetail(error)}`);
+      return send(ERROR_MESSAGE);
+    }
+    if (command.kind === "help") {
+      return send(helpMessage(promptSettings?.helpText, promptSettings?.projectHelpAppendix));
+    }
+    const runtimeSourceNamesByRole = promptSettings?.sourceNamesByRole
+      ? normalizeSourceNamesByRole(promptSettings.sourceNamesByRole)
+      : normalizedSourceNamesByRole;
+    const selected = sourceNamesForRoles(command.roles, runtimeSourceNamesByRole);
     if (selected.error) return send(selected.error);
 
     const time = now();
@@ -136,17 +126,21 @@ function createTeamsMessageHandler({
       conversationType,
       rootMessageId: threadRootMessageId(activity),
     };
+    const targetService = String(promptSettings?.service || service).trim();
+    const targetEnv = String(promptSettings?.env || env).trim();
+    const targetAccountId = promptSettings?.accountId || accountId;
     const task = answerInBackground({
       qa,
       eventStore,
       eventKey,
       previousEventKey,
-      service,
-      env,
-      accountId,
+      service: targetService,
+      env: targetEnv,
+      accountId: targetAccountId,
       message: command.question,
       originalMessage: message,
       sourceNames: selected.names,
+      ...(promptSettings ? { promptSettings } : {}),
       ...(command.commitId ? { commitId: command.commitId } : {}),
       target,
       ackActivityId,
@@ -185,6 +179,7 @@ async function answerInBackground({
   message,
   originalMessage,
   sourceNames,
+  promptSettings,
   commitId,
   target,
   ackActivityId,
@@ -202,6 +197,7 @@ async function answerInBackground({
       message,
       originalMessage,
       sourceNames,
+      ...(promptSettings ? { promptSettings } : {}),
       ...(commitId ? { commitId } : {}),
       signal,
       eventKey,
@@ -212,22 +208,24 @@ async function answerInBackground({
     if (result?.duplicate || signal.aborted) return;
     answer = String(result?.answer || "").trim();
     if (!answer) throw new Error("empty answer");
-  } catch {
+  } catch (error) {
     if (signal.aborted) return;
-    logError("Teams question failed");
+    logError(`Teams question failed: ${safeErrorDetail(error)}`);
     try {
-      await deliverMessage({ proactiveSend, target, activityId: ackActivityId, text: ERROR_MESSAGE });
+      const explanation = errorExplanation(error);
+      const text = explanation ? `${ERROR_MESSAGE}\n\n상황: ${explanation}` : ERROR_MESSAGE;
+      await deliverMessage({ proactiveSend, target, activityId: ackActivityId, text });
       await recordDelivery(eventStore, eventKey, "delivered", now, logError);
-    } catch {
-      logError("Teams reply failed");
+    } catch (error) {
+      logError(`Teams reply failed: ${safeErrorDetail(error)}`);
       await recordDelivery(eventStore, eventKey, "delivery_failed", now, logError);
     }
     return;
   }
   try {
     await deliverMessage({ proactiveSend, target, activityId: ackActivityId, text: answer });
-  } catch {
-    logError("Teams reply failed");
+  } catch (error) {
+    logError(`Teams reply failed: ${safeErrorDetail(error)}`);
     await recordDelivery(eventStore, eventKey, "delivery_failed", now, logError);
     return;
   }
@@ -251,8 +249,8 @@ function optionalActivityId(value) {
 async function recordDelivery(eventStore, eventKey, status, now, logError) {
   try {
     await eventStore.finishTeamsEvent(eventKey, status, new Date(now()).toISOString());
-  } catch {
-    logError("Teams delivery status failed");
+  } catch (error) {
+    logError(`Teams delivery status failed: ${safeErrorDetail(error)}`);
   }
 }
 
@@ -407,6 +405,13 @@ async function main() {
       sessions: runtime.sessions,
       settingsStore,
       verifyAccount: runtime.verifyAccount,
+      onSettingsChanged: async () => {
+        const latest = await settingsStore.get({ secrets: true });
+        await runtime.reload({
+          gitToken: latest.network.gitToken,
+          projects: settingsProjects(latest),
+        });
+      },
       runtimeStatus: () => state,
     });
     let codexReady = state.configured;
@@ -415,7 +420,7 @@ async function main() {
         await runtime.preflight(projects.map(({ codexAccountId }) => codexAccountId));
       } catch {
         codexReady = false;
-        console.error("Policy Bot Codex preflight failed; admin repair mode");
+        console.error("Policy Bot Codex account check failed; admin repair mode");
       }
     }
     state.ready = codexReady;
@@ -426,6 +431,22 @@ async function main() {
       projects: settings.projects,
       qa: runtime.qa,
       eventStore: runtime.sessions,
+      getPromptSettings: async (projectId) => {
+        const latest = await settingsStore.get();
+        const project = latest.projects.find(({ id }) => id === projectId);
+        if (!project) return null;
+        return {
+          helpText: latest.promptSettings.helpText,
+          globalInstructions: latest.promptSettings.globalInstructions,
+          model: latest.promptSettings.model,
+          reasoningEffort: latest.promptSettings.reasoningEffort,
+          projectHelpAppendix: project.helpAppendix,
+          service: project.scope.service,
+          env: project.scope.env,
+          accountId: project.codexAccountId,
+          sourceNamesByRole: sourceNamesForProject(project.sources),
+        };
+      },
     }) : [];
     const port = portNumber(process.env.TEAMS_PORT || "3978");
     await startTeamsApps({ adapter, bots, port });
@@ -483,6 +504,7 @@ function createProjectBots({
   projects,
   qa,
   eventStore,
+  getPromptSettings = null,
   createApp = (options) => new App(options),
 }) {
   if (!adapter || !Array.isArray(projects)) throw new TypeError("Teams projects are required");
@@ -504,6 +526,9 @@ function createProjectBots({
       env: project.scope.env,
       accountId: project.codexAccountId,
       sourceNamesByRole: sourceNamesForProject(project.sources),
+      getPromptSettings: typeof getPromptSettings === "function"
+        ? () => getPromptSettings(project.id)
+        : () => project.promptSettings || null,
       proactiveSend: ({ conversationId, conversationType, rootMessageId, activityId, text }) => {
         const message = activityId ? { type: "message", id: activityId, text } : text;
         return conversationType === "channel"

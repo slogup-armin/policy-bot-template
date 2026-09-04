@@ -50,8 +50,8 @@ function operationalReadiness({ settings, accounts, runtime = {} }) {
     blockers.push("진행 중인 종료가 끝날 때까지 기다리세요.");
   } else if (!runtime.ready) {
     botStatus = "blocked";
-    botSummary = "Codex 사전 점검 실패";
-    blockers.push("Codex 계정 로그인과 sandbox 상태를 확인하세요.");
+    botSummary = "Codex 계정 준비 실패";
+    blockers.push("Codex 계정 상태와 프로젝트 배정을 확인하세요.");
   }
 
   const sourceCount = enabledProjects.reduce((count, project) => count + project.sources.length, 0);
@@ -70,15 +70,15 @@ function operationalReadiness({ settings, accounts, runtime = {} }) {
       summary: sourceCount ? `${sourceCount}개 source · 질문 시 동기화` : "source 미설정",
     },
     {
-      id: "ngrok",
-      label: "ngrok",
-      status: settings.network.ngrokDomain ? "ready" : "blocked",
-      summary: settings.network.ngrokDomain ? "도메인 설정됨 · 터널 별도 확인" : "도메인 미설정",
+      id: "ingress",
+      label: "공개 endpoint",
+      status: settings.network.publicDomain ? "ready" : "blocked",
+      summary: settings.network.publicDomain ? "도메인 설정됨 · 터널 별도 확인" : "도메인 미설정",
     },
   ];
   if (unavailableAccounts.length) blockers.push("프로젝트의 Codex 계정을 연결하세요.");
   if (!sourceCount && enabledProjects.length) blockers.push("정책과 코드 Git source를 추가하세요.");
-  if (!settings.network.ngrokDomain) blockers.push("ngrok 도메인을 설정하세요.");
+  if (!settings.network.publicDomain) blockers.push("공개 endpoint 도메인을 설정하세요.");
 
   return {
     overall: !enabledProjects.length ? "setup" : blockers.length ? "attention" : "ready",
@@ -113,6 +113,7 @@ function createAdminRequestHandler({
   token,
   verifyAccount,
   runtimeStatus = () => ({}),
+  onSettingsChanged = null,
   allowedHosts = [],
   assetDirectory = ASSET_DIRECTORY,
   removeAccountHome,
@@ -124,13 +125,16 @@ function createAdminRequestHandler({
   if (!logins?.start || !logins?.get || !logins?.cancel) {
     throw new TypeError("admin device login manager is required");
   }
-  if (!settings?.get || !settings?.updateNetwork || !settings?.createProject
+  if (!settings?.get || !settings?.updateNetwork || !settings?.updatePromptSettings || !settings?.createProject
     || !settings?.updateProject || !settings?.deleteProject) {
     throw new TypeError("admin settings store is required");
   }
   if (typeof inspectSource !== "function") throw new TypeError("repository inspection is required");
   if (typeof verifyAccount !== "function") throw new TypeError("account verification is required");
   if (typeof runtimeStatus !== "function") throw new TypeError("runtime status is required");
+  if (onSettingsChanged !== null && typeof onSettingsChanged !== "function") {
+    throw new TypeError("settings change callback is invalid");
+  }
   const expectedToken = token ? tokenDigest(token) : null;
   const acceptedHosts = new Set([...LOOPBACK_HOSTS, ...allowedHosts]);
   const assets = new Map([
@@ -194,16 +198,27 @@ function createAdminRequestHandler({
       }
       if (request.method === "PATCH" && url.pathname === "/api/admin/network") {
         requireMutation(request, host);
+        const data = await settings.updateNetwork(await readJson(request));
+        await onSettingsChanged?.();
         return sendJson(response, 200, {
           ok: true,
-          data: await settings.updateNetwork(await readJson(request)),
+          data,
+        });
+      }
+      if (request.method === "PATCH" && url.pathname === "/api/admin/prompt-settings") {
+        requireMutation(request, host);
+        return sendJson(response, 200, {
+          ok: true,
+          data: await settings.updatePromptSettings(await readJson(request)),
         });
       }
       if (request.method === "POST" && url.pathname === "/api/admin/projects") {
         requireMutation(request, host);
+        const data = await settings.createProject(await readJson(request));
+        await onSettingsChanged?.();
         return sendJson(response, 201, {
           ok: true,
-          data: await settings.createProject(await readJson(request)),
+          data,
         });
       }
       const projectMatch = url.pathname.match(/^\/api\/admin\/projects\/([^/]+)$/);
@@ -211,13 +226,16 @@ function createAdminRequestHandler({
         const projectId = projectIdFromPath(projectMatch[1]);
         requireMutation(request, host);
         if (request.method === "PATCH") {
+          const data = await settings.updateProject(projectId, await readJson(request));
+          await onSettingsChanged?.();
           return sendJson(response, 200, {
             ok: true,
-            data: await settings.updateProject(projectId, await readJson(request)),
+            data,
           });
         }
         if (request.method === "DELETE") {
           await settings.deleteProject(projectId);
+          await onSettingsChanged?.();
           return sendJson(response, 200, { ok: true });
         }
       }
@@ -341,6 +359,7 @@ async function startAdminServer({
   settingsStore,
   verifyAccount,
   runtimeStatus,
+  onSettingsChanged,
 } = {}) {
   const config = adminConfiguration(source);
   const settings = settingsStore || createSettingsStore({
@@ -376,6 +395,7 @@ async function startAdminServer({
     token: config.token,
     verifyAccount,
     runtimeStatus,
+    onSettingsChanged,
     removeAccountHome: async (accountId) => {
       const accountHome = accountEnvironment(accountId)?.CODEX_HOME;
       if (accountHome) await rm(accountHome, { recursive: true, force: true });

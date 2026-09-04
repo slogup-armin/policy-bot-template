@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+root_dir="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+image="${POLICY_BOT_IMAGE:-policy-bot:0.1.0}"
+
+exec docker build --tag "$image" "$root_dir"

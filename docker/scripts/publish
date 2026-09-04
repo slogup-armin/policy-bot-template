@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+root_dir="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+image="${POLICY_BOT_IMAGE:-192.168.0.37:1388/teams-pharma-mall-bot/policy-bot:stable}"
+platform="${DOCKER_PUBLISH_PLATFORM:-linux/amd64}"
+
+exec docker buildx build \
+  --platform "$platform" \
+  --tag "$image" \
+  --push \
+  "$root_dir"

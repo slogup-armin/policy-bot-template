@@ -8,8 +8,6 @@ import {
   createCodexClientPool,
   createCodexQa,
   QueueFullError,
-  verifyCodexLogin,
-  verifyCodexSandbox,
 } from "./codex.mjs";
 import {
   ProjectNotFoundError,
@@ -172,9 +170,9 @@ async function createPolicyBotRuntime({
   projects,
   codexEnv,
   defaultAccountId = configuredCodexAccountId(codexEnv),
-  loginPreflight = verifyCodexLogin,
+  loginPreflight = null,
   preflightCodex = false,
-  sandboxPreflight = verifyCodexSandbox,
+  sandboxPreflight = null,
 } = {}) {
   const configuredProjects = projects === undefined ? await loadProjects(projectsFile) : projects;
   const repositories = createRepositoryManager({
@@ -185,8 +183,8 @@ async function createPolicyBotRuntime({
   const clients = createCodexClientPool({ codexEnv });
   const preflightAccount = async (accountId) => {
     const accountEnv = clients.environment(accountId);
-    await loginPreflight({ codexEnv: accountEnv });
-    await sandboxPreflight({ dataDirectory, codexEnv: accountEnv });
+    if (loginPreflight) await loginPreflight({ codexEnv: accountEnv });
+    if (sandboxPreflight) await sandboxPreflight({ dataDirectory, codexEnv: accountEnv });
   };
   const sessions = createSessionStore({
     filePath: join(dataDirectory, "sessions.sqlite"),
@@ -212,10 +210,15 @@ async function createPolicyBotRuntime({
   };
   if (preflightCodex) await preflight();
   const qa = createCodexQa({ codexForAccount: clients.get, repositories, sessions });
+  const reload = async ({ gitToken: nextGitToken = "", projects: nextProjects } = {}) => {
+    await repositories.update({ gitToken: nextGitToken, projects: nextProjects });
+    qa.reload?.();
+  };
   return {
     accountEnvironment: clients.environment,
     preflight,
     qa,
+    reload,
     sessions,
     verifyAccount: preflightAccount,
   };

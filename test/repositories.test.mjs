@@ -96,12 +96,8 @@ test("Git source 설정이 바뀌면 이전 cache가 아닌 새 scope를 동기�
       { name: "frontend", url: frontend.url, branch: "main" },
     ],
   };
-  const changedRepositories = createRepositoryManager({
-    dataDirectory: fixture.dataDirectory,
-    projects: [changedProject],
-  });
-
-  const synced = await changedRepositories.sync(scope);
+  await fixture.repositories.update({ projects: [changedProject] });
+  const synced = await fixture.repositories.sync(scope);
 
   assert.notEqual(synced.workingDirectory, fixture.scopePath);
   assert.equal(synced.basis.policy, await policy.head());

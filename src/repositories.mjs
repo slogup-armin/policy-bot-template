@@ -55,9 +55,10 @@ function createRepositoryManager({
   const normalizedProjects = Array.isArray(projects) && projects.length === 0
     ? []
     : normalizeProjects({ version: 1, projects });
-  const projectMap = new Map(
+  let projectMap = new Map(
     normalizedProjects.map((project) => [projectKey(project), project]),
   );
+  let currentGitToken = String(gitToken || "");
 
   async function sync(input, { signal } = {}) {
     const scope = normalizeScope(input);
@@ -67,7 +68,7 @@ function createRepositoryManager({
       signal?.throwIfAborted();
       return runGitCommand(args, cwd, {
         ...options,
-        ...(gitNetworkCommand(args) && gitToken ? { gitToken } : {}),
+        ...(gitNetworkCommand(args) && currentGitToken ? { gitToken: currentGitToken } : {}),
         signal,
       });
     };
@@ -83,7 +84,16 @@ function createRepositoryManager({
     }
   }
 
-  return { sync };
+  async function update({ gitToken: nextGitToken = "", projects: nextProjects } = {}) {
+    if (!Array.isArray(nextProjects)) throw new TypeError("projects are required");
+    const normalized = nextProjects.length === 0
+      ? []
+      : normalizeProjects({ version: 1, projects: nextProjects });
+    projectMap = new Map(normalized.map((project) => [projectKey(project), project]));
+    currentGitToken = String(nextGitToken || "");
+  }
+
+  return { sync, update };
 }
 
 async function inspectRepository({
