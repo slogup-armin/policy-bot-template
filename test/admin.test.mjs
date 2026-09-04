@@ -357,6 +357,7 @@ test("관리자 API가 프로젝트·계정·대화를 보호하고 내부망 �
   assert.match(adminScript.body, /Codex 공통 지침 \(서버 고정\)/);
   assert.match(adminScript.body, /짧은 구조화 보고서형/);
   assert.match(adminScript.body, /추가로 확인하면 좋은 내용/);
+  assert.match(adminScript.body, /후속 질문을 1~3개 반드시 제안한다/);
   assert.match(adminScript.body, /turn별 프롬프트 예시/);
   assert.match(adminScript.body, /참조 조건/);
   assert.match(adminScript.body, /내용 설명/);

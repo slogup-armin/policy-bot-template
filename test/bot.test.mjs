@@ -607,7 +607,8 @@ test("추가 지침과 서버 고정 응답 형식을 다음 turn prompt에 반�
   assert.match(prompt, /질문:\n현재 정책 동작을 설명해줘\n\n응답 형식 \(서버 고정\):[\s\S]*짧은 구조화 보고서형/);
   assert.match(prompt, /기본 핵심 내용은 5개 이내/);
   assert.match(prompt, /추가로 확인하면 좋은 내용/);
-  assert.match(prompt, /후속 질문을 제안하지 않는다/);
+  assert.match(prompt, /후속 질문을 1~3개 반드시 제안한다/);
+  assert.match(prompt, /단순 사실 답변이나 .*--help.*생략한다/);
   const stored = (await sessions.getConversation(sessionKey({
     service: SERVICE,
     env: ENV,
