@@ -88,6 +88,22 @@ test("시작 메시지 수정이 실패하면 최종 답변을 새 메시지로 
   assert.equal(harness.deliveries[0].status, "delivered");
 });
 
+test("후속 질문 섹션을 Teams 답변에서 시각적으로 분리한다", async () => {
+  const harness = createHarness({
+    qa: { ask: async () => ({
+      answer: "결론입니다.\n\n추가로 확인하면 좋은 내용\n\n- 상세 조건도 볼까요?",
+    }) },
+  });
+
+  await harness.handler.handle(harness.context(activity()));
+  await harness.handler.waitForIdle();
+
+  assert.equal(
+    harness.proactive[0].text,
+    "결론입니다.\n\n---\n\n**추가로 확인하면 좋은 내용**\n\n- 상세 조건도 볼까요?",
+  );
+});
+
 test("채널은 bot mention만 처리하고 해당 mention만 질문에서 제거한다", async () => {
   const harness = createHarness({ allowedUserIds: [], allowedTeamIds: ["team-1"] });
   const noMention = activity({ conversationType: "channel", teamId: "team-1", text: "정책은?" });

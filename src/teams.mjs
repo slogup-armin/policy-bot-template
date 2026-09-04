@@ -20,6 +20,8 @@ const ERROR_MESSAGE = "응답 생성에 실패했습니다.";
 const START_MESSAGE = "확인했습니다. 답변 준비 중입니다…";
 const LARGE_MESSAGE = "질문이 너무 깁니다.";
 const HELP_MESSAGE = DEFAULT_HELP_MESSAGE;
+const FOLLOW_UP_HEADING = "추가로 확인하면 좋은 내용";
+const FOLLOW_UP_SECTION_PATTERN = /(^|\n)\s*(?:#{1,6}\s*|\*{1,2}\s*|[-*]\s*)?추가로 확인하면 좋은 내용:?\s*(?:\*{1,2})?\s*(?=\n|$)/m;
 const UNKNOWN_FLAG_MESSAGE = (flag) => (
   `지원하지 않는 플래그입니다: ${flag}\n사용법은 --help를 입력하세요.`
 );
@@ -206,7 +208,7 @@ async function answerInBackground({
       ...(ackActivityId ? { ackActivityId } : {}),
     });
     if (result?.duplicate || signal.aborted) return;
-    answer = String(result?.answer || "").trim();
+    answer = formatTeamsAnswer(result?.answer);
     if (!answer) throw new Error("empty answer");
   } catch (error) {
     if (signal.aborted) return;
@@ -239,6 +241,16 @@ async function deliverMessage({ proactiveSend, target, activityId, text }) {
     if (!activityId) throw error;
     await proactiveSend({ ...target, text });
   }
+}
+
+function formatTeamsAnswer(value) {
+  const text = String(value || "").trim();
+  const match = FOLLOW_UP_SECTION_PATTERN.exec(text);
+  if (!match) return text;
+  const headingStart = match.index + match[1].length;
+  const before = text.slice(0, headingStart).trim();
+  const after = text.slice(match.index + match[0].length).trim();
+  return [before, "---", `**${FOLLOW_UP_HEADING}**`, after].filter(Boolean).join("\n\n");
 }
 
 function optionalActivityId(value) {
